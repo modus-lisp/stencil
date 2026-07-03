@@ -24,13 +24,114 @@
 (defstruct pstate (fill '(0 0 0)) (stroke :none) (stroke-width 1d0) (opacity 1d0)
                   (font-size 16d0))
 
+;;; ---- paint servers (gradients) --------------------------------------------
+(defvar *gradients* nil
+  "During a render, a hash of id -> gradient svg-node for url(#id) paints.")
+
+(defun collect-gradients (root)
+  "A hash of id -> node for every gradient element under ROOT."
+  (let ((tbl (make-hash-table :test 'equal)))
+    (map-tree (lambda (n)
+                (when (member (svg-node-name n)
+                              '("lineargradient" "radialgradient") :test #'string=)
+                  (let ((id (attr n "id"))) (when id (setf (gethash id tbl) n)))))
+              root)
+    tbl))
+
+(defun %url-id (val)
+  "The id in a url(#id) reference (or url('#id')), else NIL."
+  (when val
+    (let ((p (search "url(" val :test #'char-equal)))
+      (when p
+        (let* ((open (+ p 4)) (close (position #\) val :start open)))
+          (when close (string-trim " '\"#" (subseq val open close))))))))
+
+(defun %resolve-paint (val parent)
+  "Resolve a fill/stroke value to a colour list, :none, a (:url . id) reference, or
+   the inherited PARENT value when VAL is absent."
+  (cond ((null val) parent)
+        ((%url-id val) (cons :url (%url-id val)))
+        (t (let ((c (parse-color val))) (or c :none)))))
+
+(defun %frac (raw)
+  "A gradient coordinate as a fraction: \"50%\" and \"0.5\" both -> 0.5."
+  (if (and raw (find #\% raw)) (/ (parse-number raw) 100d0) (parse-number raw)))
+
+(defun %grad-coord (raw obb base size)
+  "Resolve a gradient coordinate RAW to user space.  OBB (objectBoundingBox) maps a
+   fraction into [BASE, BASE+SIZE]; userSpaceOnUse uses the absolute value."
+  (if obb (+ base (* (%frac raw) size))
+      (if (and raw (find #\% raw)) (+ base (* (%frac raw) size)) (parse-number raw))))
+
+(defun %grad-radius (raw obb bw bh)
+  (if obb (* (%frac raw) (sqrt (/ (+ (* bw bw) (* bh bh)) 2d0))) (parse-number raw)))
+
+(defun %stop-prop (node name)
+  (or (%style-prop (attr node "style") name) (attr node name)))
+
+(defun %gradient-stops (node)
+  "The colour stops of gradient NODE as (offset r g b a); follows href when NODE has
+   no stops of its own."
+  (let ((stops '()))
+    (loop for c across (svg-node-children node)
+          when (string= (svg-node-name c) "stop") do
+            (let* ((off (%frac (or (attr c "offset") "0")))
+                   (col (or (parse-color (or (%stop-prop c "stop-color") "black")) '(0 0 0)))
+                   (op (%stop-prop c "stop-opacity"))
+                   (a (if op (parse-number op 1d0) 1d0)))
+              (push (list (max 0d0 (min 1d0 off)) (first col) (second col) (third col) a) stops)))
+    (setf stops (nreverse stops))
+    (or stops
+        (let ((href (or (attr node "href") (attr node "xlink:href"))))
+          (when (and href (> (length href) 1) (char= (char href 0) #\#))
+            (let ((ref (and *gradients* (gethash (subseq href 1) *gradients*))))
+              (when ref (%gradient-stops ref))))))))
+
+(defun build-gradient (ctx node)
+  "A gesso gradient for gradient NODE, placed for the current path, or NIL."
+  (let ((stops (%gradient-stops node)) (kind (svg-node-name node)))
+    (when stops
+      (let ((obb (not (string-equal (or (attr node "gradientunits") "objectBoundingBox")
+                                    "userSpaceOnUse"))))
+        (multiple-value-bind (nx ny xx xy)
+            (if obb (g:path-user-bounds ctx) (values 0d0 0d0 1d0 1d0))
+          (unless nx (setf nx 0d0 ny 0d0 xx 1d0 xy 1d0))
+          (let* ((bx nx) (by ny) (bw (- xx nx)) (bh (- xy ny))
+                 (grad
+                   (cond
+                     ((string= kind "lineargradient")
+                      (g:make-linear-gradient
+                       (%grad-coord (or (attr node "x1") "0%") obb bx bw)
+                       (%grad-coord (or (attr node "y1") "0%") obb by bh)
+                       (%grad-coord (or (attr node "x2") "100%") obb bx bw)
+                       (%grad-coord (or (attr node "y2") "0%") obb by bh)))
+                     ((string= kind "radialgradient")
+                      (let ((cx (%grad-coord (or (attr node "cx") "50%") obb bx bw))
+                            (cy (%grad-coord (or (attr node "cy") "50%") obb by bh))
+                            (r  (%grad-radius (or (attr node "r") "50%") obb bw bh)))
+                        (g:make-radial-gradient cx cy 0d0 cx cy r)))
+                     (t nil))))
+            (when grad
+              (dolist (s stops)
+                (g:add-color-stop grad (first s) (list (second s) (third s) (fourth s)) (fifth s)))
+              grad)))))))
+
+(defun %paint-source (ctx paint)
+  "The gesso paint for a pstate fill/stroke value: a solid colour list, a resolved
+   gradient, or NIL (for :none or an unresolvable reference)."
+  (cond ((and (consp paint) (eq (car paint) :url))
+         (let ((node (and *gradients* (gethash (cdr paint) *gradients*))))
+           (and node (build-gradient ctx node))))
+        ((and (consp paint) (numberp (car paint))) paint)
+        (t nil)))
+
 (defun %inherit (node parent)
   "Resolve NODE's paint state, inheriting unspecified values from PARENT pstate."
   (let ((fill (%prop node "fill")) (stroke (%prop node "stroke"))
         (sw (%prop node "stroke-width")) (fs (%prop node "font-size")))
     (make-pstate
-     :fill (let ((c (and fill (parse-color fill)))) (if fill (or c :none) (pstate-fill parent)))
-     :stroke (let ((c (and stroke (parse-color stroke)))) (if stroke (or c :none) (pstate-stroke parent)))
+     :fill (%resolve-paint fill (pstate-fill parent))
+     :stroke (%resolve-paint stroke (pstate-stroke parent))
      :stroke-width (if sw (parse-length sw 1d0) (pstate-stroke-width parent))
      :opacity (pstate-opacity parent)
      :font-size (if fs (parse-length fs 16d0) (pstate-font-size parent)))))
@@ -39,12 +140,13 @@
   "Fill and/or stroke the current gesso path per pstate PS."
   (let ((fill (pstate-fill ps)) (stroke (pstate-stroke ps)))
     (unless stroke-only
-      (when (and (consp fill))
-        (g:set-fill ctx fill) (g:set-global-alpha ctx (pstate-opacity ps)) (g:fill-path ctx)))
+      (let ((p (%paint-source ctx fill)))
+        (when p (g:set-fill ctx p) (g:set-global-alpha ctx (pstate-opacity ps)) (g:fill-path ctx))))
     (unless fill-only
-      (when (and (consp stroke) (> (pstate-stroke-width ps) 0d0))
-        (g:set-stroke ctx stroke) (g:set-line-width ctx (pstate-stroke-width ps))
-        (g:set-global-alpha ctx (pstate-opacity ps)) (g:stroke-path ctx)))))
+      (let ((p (%paint-source ctx stroke)))
+        (when (and p (> (pstate-stroke-width ps) 0d0))
+          (g:set-stroke ctx p) (g:set-line-width ctx (pstate-stroke-width ps))
+          (g:set-global-alpha ctx (pstate-opacity ps)) (g:stroke-path ctx))))))
 
 (defun %shape-path (ctx node)
   "Build the gesso path for a basic-shape NODE.  Returns :stroke-only for shapes
@@ -85,21 +187,23 @@
       ((member name '("svg" "g" "a" "switch") :test #'string=)
        (loop for c across (svg-node-children node) do (render-node ctx c ps)))
       ((string= name "text")
-       (let ((tx (parse-length (attr node "x") 0d0)) (ty (parse-length (attr node "y") 0d0)))
+       (let ((tx (parse-length (attr node "x") 0d0)) (ty (parse-length (attr node "y") 0d0))
+             (p (%paint-source ctx (pstate-fill ps))))
          (g:set-font ctx (pstate-font-size ps))
-         (when (and (svg-node-text node) (consp (pstate-fill ps)))
-           (g:set-fill ctx (pstate-fill ps)) (g:set-global-alpha ctx (pstate-opacity ps))
+         (when (and (svg-node-text node) p)
+           (g:set-fill ctx p) (g:set-global-alpha ctx (pstate-opacity ps))
            (g:fill-text ctx (svg-node-text node) tx ty))
          ;; render tspan children in flow (approximate: at their own x/y)
          (loop for c across (svg-node-children node)
                when (string= (svg-node-name c) "tspan")
                  do (render-node ctx c ps))))
       ((string= name "tspan")
-       (g:set-font ctx (pstate-font-size ps))
-       (when (and (svg-node-text node) (consp (pstate-fill ps)))
-         (g:set-fill ctx (pstate-fill ps))
-         (g:fill-text ctx (svg-node-text node)
-                      (parse-length (attr node "x") 0d0) (parse-length (attr node "y") 0d0))))
+       (let ((p (%paint-source ctx (pstate-fill ps))))
+         (g:set-font ctx (pstate-font-size ps))
+         (when (and (svg-node-text node) p)
+           (g:set-fill ctx p)
+           (g:fill-text ctx (svg-node-text node)
+                        (parse-length (attr node "x") 0d0) (parse-length (attr node "y") 0d0)))))
       (t
        (let ((kind (%shape-path ctx node)))
          (case kind
@@ -126,7 +230,8 @@
       (when (and vb (> (third vb) 0) (> (fourth vb) 0))
         (g:scale ctx (/ w (third vb)) (/ h (fourth vb)))
         (g:translate ctx (- (first vb)) (- (second vb))))
-      (render-node ctx root (make-pstate))
+      (let ((*gradients* (collect-gradients root)))
+        (render-node ctx root (make-pstate)))
       ctx)))
 
 (defun render-svg (source &key width height (background '(255 255 255)))

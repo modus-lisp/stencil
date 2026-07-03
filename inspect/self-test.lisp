@@ -70,5 +70,23 @@
    <rect x='0' y='0' width='10' height='10' fill='navy'/></svg>")))
   (ok "viewBox scales unit rect to fill" (cnear (px ctx 50 50) '(0 0 128))))
 
+;;; a linear gradient (objectBoundingBox) runs red -> blue across a rect
+(let ((ctx (st:render-svg "<svg width='100' height='40'>
+   <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='0'>
+     <stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/>
+   </linearGradient></defs>
+   <rect x='0' y='0' width='100' height='40' fill='url(#g)'/></svg>")))
+  (ok "svg linear gradient left stop red"   (and (> (first (px ctx 3 20)) 200) (< (third (px ctx 3 20)) 60)))
+  (ok "svg linear gradient right stop blue" (and (< (first (px ctx 97 20)) 60) (> (third (px ctx 97 20)) 200))))
+
+;;; a radial gradient (objectBoundingBox) runs inner -> outer across a circle
+(let ((ctx (st:render-svg "<svg width='60' height='60'>
+   <defs><radialGradient id='r'>
+     <stop offset='0' stop-color='#ffff00'/><stop offset='1' stop-color='#008000'/>
+   </radialGradient></defs>
+   <circle cx='30' cy='30' r='28' fill='url(#r)'/></svg>")))
+  (ok "svg radial gradient centre is inner" (let ((c (px ctx 30 30))) (and (> (first c) 200) (> (second c) 200))))
+  (ok "svg radial gradient edge is outer"   (let ((c (px ctx 30 4)))  (and (< (first c) 80) (> (second c) 90)))))
+
 (format t "~&stencil self-test: ~a passed, ~a failed~%" *pass* *fail*)
 (when (plusp *fail*) (uiop:quit 1))
