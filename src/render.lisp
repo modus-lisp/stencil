@@ -228,8 +228,20 @@
            (ctx (g:make-context (max 1 w) (max 1 h) :background background :canvas canvas))
            (vb (parse-viewbox (attr root "viewbox"))))
       (when (and vb (> (third vb) 0) (> (fourth vb) 0))
-        (g:scale ctx (/ w (third vb)) (/ h (fourth vb)))
-        (g:translate ctx (- (first vb)) (- (second vb))))
+        ;; Fit the viewBox into the WxH box per preserveAspectRatio.  The default
+        ;; (xMidYMid meet) scales uniformly to fit and centers, so a viewBox whose
+        ;; aspect differs from the box is letterboxed — NOT stretched (HN's votearrow
+        ;; is a 32x16 viewBox in a 32x32 box; a non-uniform scale doubled it in y).
+        ;; `preserveAspectRatio: none` explicitly asks for the stretch.
+        (let ((par (attr root "preserveaspectratio")))
+          (if (and par (search "none" par :test #'char-equal))
+              (progn (g:scale ctx (/ w (third vb)) (/ h (fourth vb)))
+                     (g:translate ctx (- (first vb)) (- (second vb))))
+              (let* ((s (min (/ w (third vb)) (/ h (fourth vb))))
+                     (offx (/ (- w (* s (third vb))) 2.0)) (offy (/ (- h (* s (fourth vb))) 2.0)))
+                (g:translate ctx offx offy)
+                (g:scale ctx s s)
+                (g:translate ctx (- (first vb)) (- (second vb)))))))
       (let ((*gradients* (collect-gradients root)))
         (render-node ctx root (make-pstate)))
       ctx)))
