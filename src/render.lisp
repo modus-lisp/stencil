@@ -219,6 +219,29 @@
     (values (cond (w (parse-length w 300d0)) (vb (third vb)) (t 300d0))
             (cond (h (parse-length h 150d0)) (vb (fourth vb)) (t 150d0)))))
 
+(defun %svg-len-attr (s)
+  "A definite (non-percent, positive) length attribute value as a double, or NIL."
+  (when (and s (plusp (length s)) (not (find #\% s)))
+    (let ((v (parse-length s 0d0))) (and (plusp v) v))))
+
+(defun svg-intrinsic-dimensions (root)
+  "Intrinsic (values WIDTH HEIGHT RATIO) of an SVG per CSS/SVG sizing — each NIL when
+absent, feeding a consumer's CSS default sizing algorithm.  A definite (non-percent,
+positive) width/height attribute is that intrinsic dimension; RATIO is width/height
+when both are definite, else the viewBox aspect (vbw/vbh).  RATIO is 0 for a
+zero-width viewBox and :INFINITE for a zero-height viewBox — the degenerate ratios
+the sizing tests probe."
+  (let* ((iw (%svg-len-attr (attr root "width")))
+         (ih (%svg-len-attr (attr root "height")))
+         (vb (parse-viewbox (attr root "viewbox")))
+         (vbw (and vb (third vb))) (vbh (and vb (fourth vb)))
+         (ratio (cond ((and iw ih) (/ iw ih))
+                      ((and vbw vbh (plusp vbw) (plusp vbh)) (/ vbw vbh))
+                      ((and vbw vbh (plusp vbw) (zerop vbh)) :infinite)
+                      ((and vbw vbh (zerop vbw) (plusp vbh)) 0)
+                      (t nil))))
+    (values iw ih ratio)))
+
 (defun render-svg-to-canvas (root &key width height (background '(255 255 255)) canvas)
   "Render SVG DOM ROOT onto a scribe canvas.  WIDTH/HEIGHT override the intrinsic
    size (the layout box); a viewBox is fitted into that box.  Returns the gesso

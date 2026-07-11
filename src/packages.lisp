@@ -15,4 +15,5 @@
    ;; path data (pathdata.lisp)
    #:emit-path-data
    ;; rendering (render.lisp)
-   #:render-node #:render-svg #:render-svg-to-canvas #:svg-intrinsic-size))
+   #:render-node #:render-svg #:render-svg-to-canvas #:svg-intrinsic-size
+   #:svg-intrinsic-dimensions))
