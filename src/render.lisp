@@ -22,7 +22,8 @@
   (or (%style-prop (attr node "style") name) (attr node name)))
 
 (defstruct pstate (fill '(0 0 0)) (stroke :none) (stroke-width 1d0) (opacity 1d0)
-                  (fill-opacity 1d0) (stroke-opacity 1d0) (color '(0 0 0)) (font-size 16d0))
+                  (fill-opacity 1d0) (stroke-opacity 1d0) (color '(0 0 0)) (font-size 16d0)
+                  (fill-rule :nonzero))
 
 ;;; ---- paint servers (gradients) --------------------------------------------
 (defvar *gradients* nil
@@ -148,7 +149,8 @@
          (fill (%prop node "fill")) (stroke (%prop node "stroke"))
          (sw (%prop node "stroke-width")) (fs (%prop node "font-size"))
          (op (%prop node "opacity"))
-         (fo (%prop node "fill-opacity")) (so (%prop node "stroke-opacity")))
+         (fo (%prop node "fill-opacity")) (so (%prop node "stroke-opacity"))
+         (fr (%prop node "fill-rule")))
     (make-pstate
      :color color
      :fill (%resolve-paint fill (pstate-fill parent) color)
@@ -157,6 +159,8 @@
      :opacity (* (pstate-opacity parent) (if op (parse-number op 1d0) 1d0))
      :fill-opacity (if fo (parse-number fo 1d0) (pstate-fill-opacity parent))
      :stroke-opacity (if so (parse-number so 1d0) (pstate-stroke-opacity parent))
+     :fill-rule (if fr (if (string-equal (string-trim " " fr) "evenodd") :evenodd :nonzero)
+                    (pstate-fill-rule parent))
      :font-size (if fs (parse-length fs 16d0) (pstate-font-size parent)))))
 
 (defun %paint (ctx ps &key stroke-only fill-only)
@@ -165,6 +169,7 @@
     (unless stroke-only
       (let ((p (%paint-source ctx fill)))
         (when p (g:set-fill ctx p)
+          (g:set-fill-rule ctx (pstate-fill-rule ps))
           (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-fill-opacity ps)))
           (g:fill-path ctx))))
     (unless fill-only
@@ -174,11 +179,11 @@
           (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-stroke-opacity ps)))
           (g:stroke-path ctx))))))
 
-(defun %shape-path (ctx node)
-  "Build the gesso path for a basic-shape NODE.  Returns :stroke-only for shapes
-   with no fillable interior (line/polyline), else NIL."
+(defun %emit-shape (ctx node)
+  "Emit basic-shape NODE's geometry into the CURRENT gesso path (no begin-path, so
+   several shapes can union into one path — used for clipPath).  Returns
+   :stroke-only for shapes with no fillable interior, :skip for a non-shape."
   (let ((name (svg-node-name node)))
-    (g:begin-path ctx)
     (flet ((len (a &optional (d 0d0)) (parse-length (attr node a) d)))
       (cond
         ((string= name "rect")
@@ -199,6 +204,42 @@
          (emit-path-data ctx (attr node "d")) nil)
         (t :skip)))))
 
+(defun %shape-path (ctx node)
+  "Build the gesso path for a basic-shape NODE (begins a fresh path).  Returns
+   :stroke-only for shapes with no fillable interior (line/polyline), else NIL."
+  (g:begin-path ctx)
+  (%emit-shape ctx node))
+
+;;; ---- clipping (SVG §14.3) --------------------------------------------------
+(defun %clip-ref (node)
+  "The clipPath element referenced by NODE's `clip-path: url(#id)`, or NIL."
+  (let ((cp (%prop node "clip-path")))
+    (when (and cp *defs*)
+      (let ((id (%url-id cp)))
+        (when id
+          (let ((n (gethash id *defs*)))
+            (when (and n (string= (svg-node-name n) "clippath")) n)))))))
+
+(defun %apply-clip (ctx clip-node)
+  "Intersect the gesso clip with the union of CLIP-NODE's shapes, in the current
+   user space (clipPathUnits=userSpaceOnUse; objectBoundingBox is not handled).
+   Each shape honours its own `transform` and `clip-rule` (nonzero default)."
+  (g:begin-path ctx)
+  (let ((rule :nonzero))
+    (loop for shape across (svg-node-children clip-node)
+          for name = (svg-node-name shape)
+          when (member name '("rect" "circle" "ellipse" "polygon" "polyline"
+                              "line" "path") :test #'string=)
+          do (let ((tf (attr shape "transform"))
+                   (cr (%prop shape "clip-rule")))
+               (when (and cr (string-equal (string-trim " " cr) "evenodd"))
+                 (setf rule :evenodd))
+               (g:save ctx)
+               (when tf (apply #'g:transform ctx (parse-transform tf)))
+               (%emit-shape ctx shape)
+               (g:restore ctx)))
+    (g:clip ctx rule)))
+
 (defun render-node (ctx node parent-ps)
   "Render NODE and its subtree onto gesso context CTX, inheriting PARENT-PS."
   (let ((name (svg-node-name node)) (ps (%inherit node parent-ps)))
@@ -209,6 +250,7 @@
       (return-from render-node))
     (g:save ctx)
     (let ((tf (attr node "transform"))) (when tf (apply #'g:transform ctx (parse-transform tf))))
+    (let ((clip-node (%clip-ref node))) (when clip-node (%apply-clip ctx clip-node)))
     (cond
       ((member name '("svg" "g" "a" "switch") :test #'string=)
        (loop for c across (svg-node-children node) do (render-node ctx c ps)))
