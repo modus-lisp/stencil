@@ -22,11 +22,20 @@
   (or (%style-prop (attr node "style") name) (attr node name)))
 
 (defstruct pstate (fill '(0 0 0)) (stroke :none) (stroke-width 1d0) (opacity 1d0)
-                  (font-size 16d0))
+                  (fill-opacity 1d0) (stroke-opacity 1d0) (color '(0 0 0)) (font-size 16d0))
 
 ;;; ---- paint servers (gradients) --------------------------------------------
 (defvar *gradients* nil
   "During a render, a hash of id -> gradient svg-node for url(#id) paints.")
+
+(defvar *defs* nil
+  "During a render, a hash of id -> svg-node for every element, for <use href=#id>.")
+
+(defun collect-ids (root)
+  "A hash of id -> node for every id'd element under ROOT (for <use>)."
+  (let ((tbl (make-hash-table :test 'equal)))
+    (map-tree (lambda (n) (let ((id (attr n "id"))) (when id (setf (gethash id tbl) n)))) root)
+    tbl))
 
 (defun collect-gradients (root)
   "A hash of id -> node for every gradient element under ROOT."
@@ -46,10 +55,13 @@
         (let* ((open (+ p 4)) (close (position #\) val :start open)))
           (when close (string-trim " '\"#" (subseq val open close))))))))
 
-(defun %resolve-paint (val parent)
+(defun %resolve-paint (val parent &optional current-color)
   "Resolve a fill/stroke value to a colour list, :none, a (:url . id) reference, or
-   the inherited PARENT value when VAL is absent."
+   the inherited PARENT value when VAL is absent.  `currentColor` resolves to the
+   element's computed CSS color (SVG §12.2)."
   (cond ((null val) parent)
+        ((and (stringp val) (string-equal (string-trim " " val) "currentcolor"))
+         (or current-color '(0 0 0)))
         ((%url-id val) (cons :url (%url-id val)))
         (t (let ((c (parse-color val))) (or c :none)))))
 
@@ -126,14 +138,25 @@
         (t nil)))
 
 (defun %inherit (node parent)
-  "Resolve NODE's paint state, inheriting unspecified values from PARENT pstate."
-  (let ((fill (%prop node "fill")) (stroke (%prop node "stroke"))
-        (sw (%prop node "stroke-width")) (fs (%prop node "font-size")))
+  "Resolve NODE's paint state, inheriting unspecified values from PARENT pstate.
+   `color` / fill-opacity / stroke-opacity inherit; `opacity` is the element's OWN
+   value (SVG §14.5) and is folded multiplicatively into the parent's so a group's
+   opacity carries to non-overlapping descendants."
+  (let* ((color-raw (%prop node "color"))
+         (color (if color-raw (or (parse-color color-raw) (pstate-color parent))
+                    (pstate-color parent)))
+         (fill (%prop node "fill")) (stroke (%prop node "stroke"))
+         (sw (%prop node "stroke-width")) (fs (%prop node "font-size"))
+         (op (%prop node "opacity"))
+         (fo (%prop node "fill-opacity")) (so (%prop node "stroke-opacity")))
     (make-pstate
-     :fill (%resolve-paint fill (pstate-fill parent))
-     :stroke (%resolve-paint stroke (pstate-stroke parent))
+     :color color
+     :fill (%resolve-paint fill (pstate-fill parent) color)
+     :stroke (%resolve-paint stroke (pstate-stroke parent) color)
      :stroke-width (if sw (parse-length sw 1d0) (pstate-stroke-width parent))
-     :opacity (pstate-opacity parent)
+     :opacity (* (pstate-opacity parent) (if op (parse-number op 1d0) 1d0))
+     :fill-opacity (if fo (parse-number fo 1d0) (pstate-fill-opacity parent))
+     :stroke-opacity (if so (parse-number so 1d0) (pstate-stroke-opacity parent))
      :font-size (if fs (parse-length fs 16d0) (pstate-font-size parent)))))
 
 (defun %paint (ctx ps &key stroke-only fill-only)
@@ -141,12 +164,15 @@
   (let ((fill (pstate-fill ps)) (stroke (pstate-stroke ps)))
     (unless stroke-only
       (let ((p (%paint-source ctx fill)))
-        (when p (g:set-fill ctx p) (g:set-global-alpha ctx (pstate-opacity ps)) (g:fill-path ctx))))
+        (when p (g:set-fill ctx p)
+          (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-fill-opacity ps)))
+          (g:fill-path ctx))))
     (unless fill-only
       (let ((p (%paint-source ctx stroke)))
         (when (and p (> (pstate-stroke-width ps) 0d0))
           (g:set-stroke ctx p) (g:set-line-width ctx (pstate-stroke-width ps))
-          (g:set-global-alpha ctx (pstate-opacity ps)) (g:stroke-path ctx))))))
+          (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-stroke-opacity ps)))
+          (g:stroke-path ctx))))))
 
 (defun %shape-path (ctx node)
   "Build the gesso path for a basic-shape NODE.  Returns :stroke-only for shapes
@@ -186,6 +212,15 @@
     (cond
       ((member name '("svg" "g" "a" "switch") :test #'string=)
        (loop for c across (svg-node-children node) do (render-node ctx c ps)))
+      ((string= name "use")
+       ;; SVG §5.6: clone the referenced element at the use's x/y offset.
+       (let* ((href (or (attr node "href") (attr node "xlink:href")))
+              (ref (and href (> (length href) 1) (char= (char href 0) #\#) *defs*
+                        (gethash (subseq href 1) *defs*))))
+         (when ref
+           (g:translate ctx (parse-length (attr node "x") 0d0)
+                        (parse-length (attr node "y") 0d0))
+           (render-node ctx ref ps))))
       ((string= name "text")
        (let ((tx (parse-length (attr node "x") 0d0)) (ty (parse-length (attr node "y") 0d0))
              (p (%paint-source ctx (pstate-fill ps))))
@@ -265,7 +300,7 @@ the sizing tests probe."
                 (g:translate ctx offx offy)
                 (g:scale ctx s s)
                 (g:translate ctx (- (first vb)) (- (second vb)))))))
-      (let ((*gradients* (collect-gradients root)))
+      (let ((*gradients* (collect-gradients root)) (*defs* (collect-ids root)))
         (render-node ctx root (make-pstate)))
       ctx)))
 
