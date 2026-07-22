@@ -23,7 +23,7 @@
 
 (defstruct pstate (fill '(0 0 0)) (stroke :none) (stroke-width 1d0) (opacity 1d0)
                   (fill-opacity 1d0) (stroke-opacity 1d0) (color '(0 0 0)) (font-size 16d0)
-                  (fill-rule :nonzero))
+                  (fill-rule :nonzero) (dash-array nil) (dash-offset 0d0))
 
 ;;; ---- paint servers (gradients) --------------------------------------------
 (defvar *gradients* nil
@@ -150,7 +150,8 @@
          (sw (%prop node "stroke-width")) (fs (%prop node "font-size"))
          (op (%prop node "opacity"))
          (fo (%prop node "fill-opacity")) (so (%prop node "stroke-opacity"))
-         (fr (%prop node "fill-rule")))
+         (fr (%prop node "fill-rule"))
+         (da (%prop node "stroke-dasharray")) (dof (%prop node "stroke-dashoffset")))
     (make-pstate
      :color color
      :fill (%resolve-paint fill (pstate-fill parent) color)
@@ -161,7 +162,16 @@
      :stroke-opacity (if so (parse-number so 1d0) (pstate-stroke-opacity parent))
      :fill-rule (if fr (if (string-equal (string-trim " " fr) "evenodd") :evenodd :nonzero)
                     (pstate-fill-rule parent))
+     :dash-array (if da (%parse-dasharray da) (pstate-dash-array parent))
+     :dash-offset (if dof (parse-length dof 0d0) (pstate-dash-offset parent))
      :font-size (if fs (parse-length fs 16d0) (pstate-font-size parent)))))
+
+(defun %parse-dasharray (s)
+  "Parse an SVG stroke-dasharray value (comma/space separated lengths) to a list of
+   doubles, or NIL for `none`/empty (stroke-dasharray is inherited)."
+  (when (and s (not (string-equal (string-trim " " s) "none")))
+    (let ((nums (parse-numbers (substitute #\Space #\, s))))
+      (and nums (mapcar (lambda (x) (float x 1d0)) nums)))))
 
 (defun %paint (ctx ps &key stroke-only fill-only)
   "Fill and/or stroke the current gesso path per pstate PS."
@@ -176,6 +186,7 @@
       (let ((p (%paint-source ctx stroke)))
         (when (and p (> (pstate-stroke-width ps) 0d0))
           (g:set-stroke ctx p) (g:set-line-width ctx (pstate-stroke-width ps))
+          (g:set-line-dash ctx (pstate-dash-array ps) (pstate-dash-offset ps))
           (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-stroke-opacity ps)))
           (g:stroke-path ctx))))))
 
