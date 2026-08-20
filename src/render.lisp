@@ -641,6 +641,30 @@
       (g:restore ctx)
       (g:clip ctx rule))))
 
+(defun %anchor-x (ctx node text x)
+  "X shifted for `text-anchor\' (SVG 1.1 \u00a710.9.1): the given X is where the anchor
+   sits, not necessarily where the text starts.  `middle\' centres the advance on it and
+   `end\' puts the advance before it.
+
+   This was not implemented, and it is most of what the text bucket was failing on: with
+   the fonts finally matched, the residual difference on a plain centred label was two
+   copies of the same word side by side in the diff — same glyphs, same size, wrong
+   place.  text-anchor is INHERITED, so it is read with %PROP up the tree by the caller\'s
+   pstate normally; here it is taken from the element and its ancestors directly, which
+   covers the corpus\'s shape of putting it on the <text> or on a wrapping <g>."
+  (let ((a (or (%prop node "text-anchor")
+               (let ((p (svg-node-parent node)))
+                 (loop while p
+                       for v = (%prop p "text-anchor")
+                       when v return v
+                       do (setf p (svg-node-parent p)))))))
+    (if (null a)
+        x
+        (let ((a (string-downcase (string-trim " " a))))
+          (cond ((string= a "middle") (- x (/ (g:text-width ctx text) 2)))
+                ((string= a "end") (- x (g:text-width ctx text)))
+                (t x))))))
+
 (defun render-node (ctx node parent-ps)
   "Render NODE and its subtree onto gesso context CTX, inheriting PARENT-PS."
   ;; LET* and in this order: %INHERIT resolves this node's own font-size, and a
@@ -680,12 +704,13 @@
                           (parse-length (attr node "y") 0d0))
              (render-node ctx ref ps)))))
       ((string= name "text")
-       (let ((tx (parse-length (attr node "x") 0d0)) (ty (parse-length (attr node "y") 0d0))
-             (p (%paint-source ctx (pstate-fill ps))))
+       (let* ((tx (parse-length (attr node "x") 0d0)) (ty (parse-length (attr node "y") 0d0))
+              (p (%paint-source ctx (pstate-fill ps))))
          (g:set-font ctx (pstate-font-size ps))
          (when (and (svg-node-text node) p)
            (g:set-fill ctx p) (g:set-global-alpha ctx (pstate-opacity ps))
-           (g:fill-text ctx (svg-node-text node) tx ty))
+           (g:fill-text ctx (svg-node-text node)
+                        (%anchor-x ctx node (svg-node-text node) tx) ty))
          ;; render tspan children in flow (approximate: at their own x/y)
          (loop for c across (svg-node-children node)
                when (string= (svg-node-name c) "tspan")
@@ -696,7 +721,9 @@
          (when (and (svg-node-text node) p)
            (g:set-fill ctx p)
            (g:fill-text ctx (svg-node-text node)
-                        (parse-length (attr node "x") 0d0) (parse-length (attr node "y") 0d0)))))
+                        (%anchor-x ctx node (svg-node-text node)
+                                   (parse-length (attr node "x") 0d0))
+                        (parse-length (attr node "y") 0d0)))))
       (t
        (let ((kind (%shape-path ctx node)))
          (case kind

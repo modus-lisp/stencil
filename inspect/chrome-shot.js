@@ -23,6 +23,58 @@
 //   node inspect/chrome-shot.js manifest.tsv > sizes.tsv
 const { chromium } = require('/home/claude/pw/node_modules/playwright');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// ---- FONTS, and why this is not optional ------------------------------------------------
+// 379 of the corpus's 1722 tests are text, and until this existed not one of them measured
+// anything.  Chromium drew them with the system font stack and stencil with scribe's shipped
+// Liberation faces, so EVERY text test differed a little everywhere — the harness's own
+// histogram showed one mode straddling the pass/fail cut (45 just inside, 233 just outside,
+// 1 beyond 20% wrong), which is the signature of a systematic difference rather than of
+// conformance.  A score computed from that is a measurement of the threshold.
+//
+// The corpus ships the faces its tests name.  With SVG_FONTS_DIR set, Chromium is given a
+// fontconfig that can see THOSE AND NOTHING ELSE — no system fallback, because a fallback is
+// exactly the silent substitution that makes the comparison meaningless again.  The Lisp side
+// points scribe at the same files.  Both then draw `font-family="Noto Sans"' with the same
+// bytes, and a difference means a difference.
+function fontConfig(dir) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'svgfc-')), 'fonts.conf');
+  fs.writeFileSync(file, `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>${dir}</dir>
+  <cachedir>${path.dirname(file)}/cache</cachedir>
+  <!-- HINTING OFF, and this is the second half of making text comparable.  Chromium hints
+       glyphs through fontconfig, nudging stems onto the pixel grid, while scribe
+       rasterizes the outline as drawn; the same face hinted and unhinted differs by a
+       pixel here and there on every glyph.  MEASURED, both ways, with everything else
+       held fixed: 103/379 with hinting on, 126/379 with it off.  (An earlier version of
+       this comment asserted the same thing off a measurement taken while the Lisp side
+       was silently loading NO font at all, which proved nothing whatever.) -->
+  <match target="font">
+    <edit name="hinting" mode="assign"><bool>false</bool></edit>
+    <edit name="hintstyle" mode="assign"><const>hintnone</const></edit>
+    <edit name="autohint" mode="assign"><bool>false</bool></edit>
+    <edit name="antialias" mode="assign"><bool>true</bool></edit>
+  </match>
+  <!-- The generic families resolve inside the corpus too, so a test naming sans-serif
+       gets the corpus's sans and not whatever the box happens to have. -->
+  <match target="pattern"><test name="family"><string>sans-serif</string></test>
+    <edit name="family" mode="assign" binding="same"><string>Noto Sans</string></edit></match>
+  <match target="pattern"><test name="family"><string>serif</string></test>
+    <edit name="family" mode="assign" binding="same"><string>Noto Serif</string></edit></match>
+  <match target="pattern"><test name="family"><string>monospace</string></test>
+    <edit name="family" mode="assign" binding="same"><string>Noto Mono</string></edit></match>
+</fontconfig>
+`);
+  return file;
+}
+if (process.env.SVG_FONTS_DIR) {
+  process.env.FONTCONFIG_FILE = fontConfig(process.env.SVG_FONTS_DIR);
+  process.stderr.write(`chrome-shot: fonts from ${process.env.SVG_FONTS_DIR}\n`);
+}
 
 const entries = fs.readFileSync(process.argv[2], 'utf-8')
   .split('\n').map(s => s.trim()).filter(Boolean)

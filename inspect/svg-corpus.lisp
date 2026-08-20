@@ -34,6 +34,7 @@
 ;;;; read when deciding what a bucket's failures have in common.
 
 (require :asdf)
+(require :sb-posix)
 (let ((here (directory-namestring *load-truename*)))
   ;; The SIBLINGS, all of them, and not a hand-listed few: this file's ancestor pushed
   ;; stencil, gesso and scribe by name, and when scribe later grew a brotli-pure dependency
@@ -53,6 +54,62 @@
 (defpackage #:stencil.corpus
   (:use #:cl) (:local-nicknames (#:st #:stencil) (#:g #:gesso) (#:p #:pigment)))
 (in-package #:stencil.corpus)
+
+;;; ---- fonts ----------------------------------------------------------------------------
+
+(defun use-corpus-fonts (dir)
+  "Point scribe at the corpus's OWN faces, so stencil draws `font-family=\"Noto Sans\"'
+   with the same bytes Chromium does.
+
+   Without this the text bucket measures nothing: Chromium used the system stack and
+   scribe its shipped Liberation faces, so all 379 text tests differed a little
+   everywhere and the wrong-pixel histogram was one mode sitting on the pass/fail cut —
+   45 tests just inside it, 233 just outside, 1 beyond 20% wrong.  Moving the threshold
+   would have moved the score by two hundred tests, which is the definition of a number
+   that is about the threshold and not about the renderer.
+
+   scribe resolves a CSS family to one of a few FACE KEYS, so this replaces the key
+   table rather than adding names: the corpus's tests overwhelmingly ask for Noto Sans,
+   and what matters is that both sides agree on the file."
+  ;; A TRAILING SLASH, or MERGE-PATHNAMES treats the last component as a FILE NAME and
+  ;; resolves every face into the PARENT directory.  Without it scribe found no font,
+  ;; drew no text, and the corpus's text bucket went UP by 56 tests — because a blank
+  ;; canvas differs from small text by less than the 2% tolerance, while text in the
+  ;; wrong face differs by more.  Drawing nothing scored better than drawing badly, and
+  ;; it took a diff image to notice.
+  (setf scribe::*fonts-dir*
+        (pathname (if (char= (char dir (1- (length dir))) #\/) dir
+                      (concatenate 'string dir "/"))))
+  (setf scribe::*face-files*
+        '(((:sans  :regular :roman)  "NotoSans-Regular.ttf")
+          ((:sans  :regular :italic) "NotoSans-Italic.ttf")
+          ((:sans  :bold    :roman)  "NotoSans-Bold.ttf")
+          ((:sans  :bold    :italic) "NotoSans-Bold.ttf")
+          ((:serif :regular :roman)  "NotoSerif-Regular.ttf")
+          ((:serif :regular :italic) "NotoSerif-Regular.ttf")
+          ((:serif :bold    :roman)  "NotoSerif-Regular.ttf")
+          ((:serif :bold    :italic) "NotoSerif-Regular.ttf")
+          ((:mono  :regular :roman)  "NotoMono-Regular.ttf")
+          ((:mono  :regular :italic) "NotoMono-Regular.ttf")
+          ((:mono  :bold    :roman)  "NotoMono-Regular.ttf")
+          ((:mono  :bold    :italic) "NotoMono-Regular.ttf")))
+  ;; The cache is keyed by face key, not by file, so a resolved face from before the
+  ;; swap would survive it and quietly keep drawing Liberation.
+  (clrhash scribe::*font-cache*)
+  ;; AND PROVE IT LOADED.  This is the guard the trailing-slash bug walked straight
+  ;; past: scribe answers a failed face with NIL, the text branch quietly draws nothing,
+  ;; and a harness that renders no text still produces a number — a better-looking one,
+  ;; as it turned out.  A grader must fail loudly when its own setup is wrong, because
+  ;; every result after that point is about the setup.
+  (let ((face (scribe::%open-face '(:sans :regular :roman))))
+    (unless face
+      (format *error-output*
+              "~&FATAL: no face loaded from ~a — the grader would report a renderer that ~
+               draws no text as one that agrees with the reference.~%"
+              scribe::*fonts-dir*)
+      (finish-output *error-output*)
+      (sb-ext:exit :code 3)))
+  (format t "~&  fonts: ~a~%" scribe::*fonts-dir*))
 
 ;;; ---- the metric -----------------------------------------------------------------------
 
@@ -282,6 +339,10 @@
   (unless sizes
     (format t "usage: … --load inspect/svg-corpus.lisp -- <sizes.tsv> [out-dir] [corpus-root]~%")
     (sb-ext:exit :code 2))
+  ;; The SAME environment variable the reference pass reads, so the two sides cannot be
+  ;; pointed at different fonts by pointing only one of them.
+  (let ((fonts (sb-posix:getenv "SVG_FONTS_DIR")))
+    (when fonts (use-corpus-fonts fonts)))
   (let ((results (run sizes out root)))
     (report results)
     ;; The failures themselves, so a run is useful without opening the PNGs.
