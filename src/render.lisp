@@ -262,26 +262,46 @@
          (fo (%prop node "fill-opacity")) (so (%prop node "stroke-opacity"))
          (fr (%prop node "fill-rule"))
          (da (%prop node "stroke-dasharray")) (dof (%prop node "stroke-dashoffset")))
-    (make-pstate
-     :color color
-     :fill (%resolve-paint fill (pstate-fill parent) color)
-     :stroke (%resolve-paint stroke (pstate-stroke parent) color)
-     :stroke-width (if sw (parse-length sw 1d0) (pstate-stroke-width parent))
-     :opacity (* (pstate-opacity parent) (if op (parse-number op 1d0) 1d0))
-     :fill-opacity (if fo (parse-number fo 1d0) (pstate-fill-opacity parent))
-     :stroke-opacity (if so (parse-number so 1d0) (pstate-stroke-opacity parent))
-     :fill-rule (if fr (if (string-equal (string-trim " " fr) "evenodd") :evenodd :nonzero)
-                    (pstate-fill-rule parent))
-     :dash-array (if da (%parse-dasharray da) (pstate-dash-array parent))
-     :dash-offset (if dof (parse-length dof 0d0) (pstate-dash-offset parent))
-     :font-size (if fs (parse-length fs 16d0) (pstate-font-size parent)))))
+    ;; FONT-SIZE FIRST, and then bound, because `em' on any OTHER property of this
+    ;; element means this element's own font-size — only on font-size itself does it
+    ;; mean the parent's (CSS Values §5.1.1).  Resolving them all at once left
+    ;; stroke-dashoffset="1.5em" on a font-size="20" circle measuring against the
+    ;; inherited 16, which is the kind of wrong that looks nearly right.
+    (let* ((font-size (if fs (parse-length fs 16d0) (pstate-font-size parent)))
+           (*font-size* font-size)
+           ;; A percentage on a length that lies along no axis resolves against the
+           ;; normalised diagonal (SVG 1.1 §7.10) — stroke-width and the dash lengths
+           ;; are the ones that reach here.
+           (diag (sqrt (/ (+ (* *viewport-width* *viewport-width*)
+                             (* *viewport-height* *viewport-height*))
+                          2d0))))
+      (make-pstate
+       :color color
+       :fill (%resolve-paint fill (pstate-fill parent) color)
+       :stroke (%resolve-paint stroke (pstate-stroke parent) color)
+       :stroke-width (if sw (parse-length sw 1d0 diag) (pstate-stroke-width parent))
+       :opacity (* (pstate-opacity parent) (if op (parse-number op 1d0) 1d0))
+       :fill-opacity (if fo (parse-number fo 1d0) (pstate-fill-opacity parent))
+       :stroke-opacity (if so (parse-number so 1d0) (pstate-stroke-opacity parent))
+       :fill-rule (if fr (if (string-equal (string-trim " " fr) "evenodd") :evenodd :nonzero)
+                      (pstate-fill-rule parent))
+       :dash-array (if da (%parse-dasharray da diag) (pstate-dash-array parent))
+       :dash-offset (if dof (parse-length dof 0d0 diag) (pstate-dash-offset parent))
+       :font-size font-size))))
 
-(defun %parse-dasharray (s)
-  "Parse an SVG stroke-dasharray value (comma/space separated lengths) to a list of
-   doubles, or NIL for `none`/empty (stroke-dasharray is inherited)."
+(defun %parse-dasharray (s &optional (percent-basis nil))
+  "Parse an SVG stroke-dasharray value (comma/space separated LENGTHS) to a list of
+   doubles, or NIL for `none`/empty (stroke-dasharray is inherited).
+
+   PARSE-LENGTH per entry, not PARSE-NUMBERS over the lot: the entries carry units
+   like everything else, and reading them as bare numbers silently turned `2em 4em'
+   into a 2-and-4 unit dash."
   (when (and s (not (string-equal (string-trim " " s) "none")))
-    (let ((nums (parse-numbers (substitute #\Space #\, s))))
-      (and nums (mapcar (lambda (x) (float x 1d0)) nums)))))
+    (let* ((toks (remove "" (uiop:split-string (substitute #\Space #\, s)
+                                               :separator " ")
+                         :test #'string=))
+           (vals (mapcar (lambda (t*) (parse-length t* 0d0 percent-basis)) toks)))
+      (and vals (some #'plusp vals) vals))))
 
 (defun %paint (ctx ps &key stroke-only fill-only)
   "Fill and/or stroke the current gesso path per pstate PS."
@@ -299,6 +319,19 @@
           (g:set-line-dash ctx (pstate-dash-array ps) (pstate-dash-offset ps))
           (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-stroke-opacity ps)))
           (g:stroke-path ctx))))))
+
+(defun %pct-basis (attr-name)
+  "What a percentage on geometry attribute ATTR-NAME resolves against (SVG 1.1 §7.10):
+   the viewport WIDTH for horizontal lengths, its HEIGHT for vertical ones, and for a
+   length on neither axis — a circle's r — the normalised diagonal, which is the only
+   value that treats the two axes alike."
+  (cond ((member attr-name '("x" "x1" "x2" "cx" "rx" "width") :test #'string=)
+         *viewport-width*)
+        ((member attr-name '("y" "y1" "y2" "cy" "ry" "height") :test #'string=)
+         *viewport-height*)
+        (t (sqrt (/ (+ (* *viewport-width* *viewport-width*)
+                       (* *viewport-height* *viewport-height*))
+                    2d0)))))
 
 (defun %rect-radii (rx-raw ry-raw w h)
   "The effective (values rx ry) of a <rect>, per SVG 1.1 §9.2.  Either radius alone
@@ -340,16 +373,30 @@
    several shapes can union into one path — used for clipPath).  Returns
    :stroke-only for shapes with no fillable interior, :skip for a non-shape."
   (let ((name (svg-node-name node)))
-    (flet ((len (a &optional (d 0d0)) (parse-length (attr node a) d)))
+    (flet ((len (a &optional (d 0d0)) (parse-length (attr node a) d (%pct-basis a))))
       (cond
         ((string= name "rect")
-         (%emit-rect ctx (len "x") (len "y") (len "width") (len "height")
-                     (attr node "rx") (attr node "ry"))
-         nil)
+         (let ((w (len "width")) (h (len "height")))
+           (if (or (<= w 0d0) (<= h 0d0)) :skip
+               (progn (%emit-rect ctx (len "x") (len "y") w h
+                                  (attr node "rx") (attr node "ry"))
+                      nil))))
+        ;; A NEGATIVE radius is an error and a ZERO radius disables rendering (SVG 1.1
+        ;; §9.3-9.4) — neither is a shape to be drawn with the absolute value, which is
+        ;; what fell out of passing them straight to gesso.
         ((string= name "circle")
-         (g:arc ctx (len "cx") (len "cy") (len "r") 0d0 (* 2d0 pi) nil) nil)
+         (let ((r (len "r")))
+           (if (<= r 0d0) :skip
+               (progn (g:arc ctx (len "cx") (len "cy") r 0d0 (* 2d0 pi) nil) nil))))
         ((string= name "ellipse")
-         (g:ellipse ctx (len "cx") (len "cy") (len "rx") (len "ry") 0d0 0d0 (* 2d0 pi) nil) nil)
+         ;; `auto': a missing rx takes ry's value and vice versa (SVG2 §10.4); with
+         ;; neither there is no ellipse at all.
+         (let* ((rx-raw (attr node "rx")) (ry-raw (attr node "ry"))
+                (rx (if rx-raw (len "rx") (and ry-raw (len "ry"))))
+                (ry (if ry-raw (len "ry") (and rx-raw (len "rx")))))
+           (if (or (null rx) (null ry) (<= rx 0d0) (<= ry 0d0)) :skip
+               (progn (g:ellipse ctx (len "cx") (len "cy") rx ry 0d0 0d0 (* 2d0 pi) nil)
+                      nil))))
         ((string= name "line")
          (g:move-to ctx (len "x1") (len "y1")) (g:line-to ctx (len "x2") (len "y2")) :stroke-only)
         ((or (string= name "polyline") (string= name "polygon"))
@@ -400,7 +447,11 @@
 
 (defun render-node (ctx node parent-ps)
   "Render NODE and its subtree onto gesso context CTX, inheriting PARENT-PS."
-  (let ((name (svg-node-name node)) (ps (%inherit node parent-ps)))
+  ;; LET* and in this order: %INHERIT resolves this node's own font-size, and a
+  ;; font-size of "2em" means twice the PARENT's — so *FONT-SIZE* must still hold the
+  ;; parent's value while %INHERIT runs, and the node's only afterwards.
+  (let* ((name (svg-node-name node)) (ps (%inherit node parent-ps))
+         (*font-size* (pstate-font-size ps)))
     ;; non-rendered / metadata elements
     (when (member name '("defs" "title" "desc" "metadata" "style" "symbol" "clippath"
                          "lineargradient" "radialgradient" "filter" "mask" "marker")
@@ -507,8 +558,21 @@ the sizing tests probe."
                 (g:translate ctx offx offy)
                 (g:scale ctx s s)
                 (g:translate ctx (- (first vb)) (- (second vb)))))))
-      (let ((*gradients* (collect-gradients root)) (*defs* (collect-ids root))
-            (*patterns* (collect-patterns root)))
+      (let* ((*gradients* (collect-gradients root)) (*defs* (collect-ids root))
+             (*patterns* (collect-patterns root))
+             ;; The viewport vw/vh/vmin/vmax resolve against, in USER units: the
+             ;; viewBox's extent when there is one, since that is what a user unit
+             ;; means inside it, and the layout box otherwise.
+             (*viewport-width* (if (and vb (plusp (third vb))) (float (third vb) 1d0)
+                                   (float w 1d0)))
+             (*viewport-height* (if (and vb (plusp (fourth vb))) (float (fourth vb) 1d0)
+                                    (float h 1d0)))
+             ;; The root's own font-size, for rem/rlh — resolved before any element
+             ;; has changed *FONT-SIZE*, so `rem' means the root's and not the
+             ;; nearest ancestor's.
+             (*root-font-size* (let ((fs (%prop root "font-size")))
+                                 (if fs (parse-length fs 16d0) 16d0)))
+             (*font-size* *root-font-size*))
         (render-node ctx root (make-pstate)))
       ctx)))
 

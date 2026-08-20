@@ -11,10 +11,17 @@
       (when (and (< i n) (char= (char s i) #\.))
         (incf i)
         (loop while (and (< i n) (digit-char-p (char s i))) do (incf i) (setf digits t)))
+      ;; An `e' only begins an EXPONENT if digits actually follow it (after an optional
+      ;; sign).  Without that lookahead "1em" consumed the "e", read-from-string choked
+      ;; on "1e", and the whole length fell back to its default — so every em/ex length
+      ;; was zero long before the unit was ever looked at, and adding em support to
+      ;; PARSE-LENGTH changed nothing at all until this was fixed too.
       (when (and (< i n) (member (char s i) '(#\e #\E)) digits)
-        (incf i)
-        (when (and (< i n) (member (char s i) '(#\+ #\-))) (incf i))
-        (loop while (and (< i n) (digit-char-p (char s i))) do (incf i)))
+        (let ((j (1+ i)))
+          (when (and (< j n) (member (char s j) '(#\+ #\-))) (incf j))
+          (when (and (< j n) (digit-char-p (char s j)))
+            (setf i j)
+            (loop while (and (< i n) (digit-char-p (char s i))) do (incf i)))))
       (if digits
           (values (let ((*read-default-float-format* 'double-float))
                     (ignore-errors (coerce (read-from-string (subseq s start i)) 'double-float)))
@@ -35,19 +42,78 @@
 (defun parse-number (s &optional (default 0d0))
   (or (first (parse-numbers s)) default))
 
+;;; ---- the context a length is resolved against -----------------------------
+;;;
+;;; A CSS length is not a number: `1em' is a font size away from a value and `1vmin'
+;;; is a viewport away.  These carry that context, as specials rather than as an
+;;; argument, because PARSE-LENGTH is called from shape emission that never had a
+;;; pstate threaded through it and adding one would touch every shape.
+
+(defvar *font-size* 16d0
+  "The computed font-size in user units, for em/ex/ch/ic/lh.")
+(defvar *root-font-size* 16d0
+  "The root element's font-size, for rem/rlh.")
+(defvar *viewport-width* 0d0)
+(defvar *viewport-height* 0d0)
+
+(defun %length-unit (str)
+  "The unit suffix of length STR, downcased, or \"\" for a plain number.  Taken from
+   the END, which is the entire point: the old code asked (SEARCH \"in\" STR), so
+   `1vmin' contained \"in\" and was silently read as ONE INCH — 96 user units instead
+   of a fraction of the viewport."
+  (let ((end (length str)))
+    (loop while (and (plusp end)
+                     (let ((c (char str (1- end))))
+                       (or (alpha-char-p c) (char= c #\%))))
+          do (decf end))
+    (string-downcase (subseq str end))))
+
 (defun parse-length (s &optional (default 0d0) (percent-basis nil))
-  "A length as user units.  A trailing % resolves against PERCENT-BASIS when
-   given; px/unitless are 1:1; pt/pc/mm/cm/in approximated at 96dpi."
+  "A length as user units.  Absolute units are at 96dpi; font-relative units resolve
+   against *FONT-SIZE* / *ROOT-FONT-SIZE* and viewport units against *VIEWPORT-WIDTH*
+   and *VIEWPORT-HEIGHT*; a trailing % uses PERCENT-BASIS when one is given.
+
+   ex/ch/ic are APPROXIMATED as fractions of the font size rather than measured from
+   the face (x-height, the advance of `0', the advance of U+6C34).  That is a real
+   difference from a browser and the corpus can see it; it is here because the wrong
+   answer before was to treat `1ex' as ONE USER UNIT, which is not close to anything."
   (if (or (null s) (zerop (length s))) default
-      (let ((v (parse-number s default)) (str (string-trim " " s)))
+      (let* ((str (string-trim " " s))
+             (v (parse-number str default))
+             (u (%length-unit str))
+             (vmin (min *viewport-width* *viewport-height*))
+             (vmax (max *viewport-width* *viewport-height*)))
         (cond
-          ((and percent-basis (find #\% str)) (* percent-basis (/ v 100d0)))
-          ((search "pt" str) (* v 96d0 (/ 1d0 72d0)))
-          ((search "pc" str) (* v 16d0))
-          ((search "mm" str) (* v 96d0 (/ 1d0 25.4d0)))
-          ((search "cm" str) (* v 96d0 (/ 1d0 2.54d0)))
-          ((search "in" str) (* v 96d0))
-          (t v)))))
+          ((string= u "") v)
+          ((string= u "px") v)
+          ((string= u "%") (if percent-basis (* percent-basis (/ v 100d0)) v))
+          ;; font-relative
+          ((string= u "em") (* v *font-size*))
+          ((string= u "rem") (* v *root-font-size*))
+          ((string= u "ex") (* v 0.5d0 *font-size*))
+          ((string= u "ch") (* v 0.5d0 *font-size*))
+          ((string= u "ic") (* v *font-size*))
+          ((string= u "lh") (* v 1.2d0 *font-size*))
+          ((string= u "rlh") (* v 1.2d0 *root-font-size*))
+          ;; viewport-relative
+          ((string= u "vw") (* v (/ *viewport-width* 100d0)))
+          ((string= u "vh") (* v (/ *viewport-height* 100d0)))
+          ((string= u "vmin") (* v (/ vmin 100d0)))
+          ((string= u "vmax") (* v (/ vmax 100d0)))
+          ((or (string= u "vi") (string= u "vb"))
+           ;; Inline/block axes of a horizontal-tb root: vi is the width, vb the height.
+           (* v (/ (if (string= u "vi") *viewport-width* *viewport-height*) 100d0)))
+          ;; absolute, at 96dpi
+          ((string= u "pt") (* v 96d0 (/ 1d0 72d0)))
+          ((string= u "pc") (* v 16d0))
+          ((string= u "mm") (* v 96d0 (/ 1d0 25.4d0)))
+          ((string= u "cm") (* v 96d0 (/ 1d0 2.54d0)))
+          ((string= u "q")  (* v 96d0 (/ 1d0 101.6d0)))   ; a quarter-millimetre
+          ((string= u "in") (* v 96d0))
+          ;; AN UNKNOWN UNIT IS AN INVALID LENGTH, not a bare number: `10foo' must not
+          ;; quietly become 10.  SVG treats an unparseable attribute as absent, which
+          ;; is what DEFAULT is.
+          (t default)))))
 
 (defun parse-viewbox (s)
   "A viewBox \"minx miny w h\" as (list minx miny w h) doubles, or NIL."
