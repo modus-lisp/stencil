@@ -641,6 +641,195 @@
       (g:restore ctx)
       (g:clip ctx rule))))
 
+
+;;; ---- <image> ---------------------------------------------------------------
+;;;
+;;; An <image> is a raster or an SVG placed in a box.  The raster half cannot live
+;;; here: decoding PNG/JPEG/GIF/WebP is PIGMENT's job, and pigment DEPENDS ON STENCIL
+;;; (it renders SVG through us), so a dependency the other way would be a cycle.  So
+;;; the decoder is a HOOK the host installs, and stencil owns only what it can: the
+;;; fetch, the SVG case, and the geometry.
+
+(defvar *image-decoder* nil
+  "Host hook: a function of an octet vector returning (values RGBA W H) — straight
+   alpha, row 0 at the top — or NIL if it cannot decode those bytes.  weft and the
+   corpus harness install PIGMENT's; with none installed a raster <image> draws
+   nothing, which is the honest behaviour for a renderer that cannot see the bytes.")
+
+(defvar *document-directory* nil
+  "Directory the SVG being rendered came from, for resolving a relative <image href>.
+   NIL means relative hrefs do not resolve — a renderer handed a string and no origin
+   has no business guessing one.")
+
+(defparameter %b64-chars
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+(defun %base64-decode (string)
+  "STRING as an octet vector, ignoring whitespace and padding.  Here rather than
+   borrowed because the whole point of this file's layer is that it has no host."
+  (let ((out (make-array (ceiling (* 3 (length string)) 4)
+                         :element-type '(unsigned-byte 8) :fill-pointer 0))
+        (acc 0) (bits 0))
+    (loop for ch across string
+          for v = (position ch %b64-chars)
+          when v do
+            (setf acc (logior (ash acc 6) v))
+            (incf bits 6)
+            (when (>= bits 8)
+              (decf bits 8)
+              (vector-push (ldb (byte 8 bits) acc) out)))
+    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+
+(defun %data-uri-parts (href)
+  "(values MIME PAYLOAD-STRING BASE64-P) for a data: URI, or NIL."
+  (when (and (> (length href) 5) (string-equal "data:" (subseq href 0 5)))
+    (let ((comma (position #\, href)))
+      (when comma
+        (let ((meta (subseq href 5 comma)))
+          (values (subseq meta 0 (or (position #\; meta) (length meta)))
+                  (subseq href (1+ comma))
+                  (search ";base64" meta :test #'char-equal)))))))
+
+(defun %percent-decode (s)
+  (with-output-to-string (o)
+    (let ((i 0) (n (length s)))
+      (loop while (< i n)
+            do (let ((c (char s i)))
+                 (if (and (char= c #\%) (< (+ i 2) n))
+                     (progn (write-char (code-char (parse-integer s :start (1+ i) :end (+ i 3)
+                                                                  :radix 16 :junk-allowed t))
+                                        o)
+                            (incf i 3))
+                     (progn (write-char c o) (incf i))))))))
+
+(defun %image-bytes (href)
+  "The bytes an <image href> names: a data: URI, or a file relative to
+   *DOCUMENT-DIRECTORY*.  NIL for anything else — notably http(s), because fetching
+   over the network is not a rendering library's decision to make."
+  (multiple-value-bind (mime payload b64) (%data-uri-parts href)
+    (cond
+      (payload (values (if b64 (%base64-decode payload)
+                           (map '(simple-array (unsigned-byte 8) (*)) #'char-code
+                                (%percent-decode payload)))
+                       mime))
+      ((or (search "://" href) (null *document-directory*)) nil)
+      (t (let ((path (merge-pathnames href *document-directory*)))
+           (when (probe-file path)
+             (with-open-file (in path :element-type '(unsigned-byte 8))
+               (let ((b (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                 (read-sequence b in)
+                 (values b nil)))))))))
+
+(defun %svg-bytes-p (bytes mime)
+  "True when BYTES are SVG/XML rather than a raster: the MIME says so, or the first
+   non-space character is a `<'.  The corpus has data URIs typed `data:;base64' with
+   no mime at all, so sniffing is not optional."
+  (or (and mime (search "svg" mime :test #'char-equal))
+      (loop for i from 0 below (min 64 (length bytes))
+            for c = (code-char (aref bytes i))
+            unless (member c '(#\Space #\Tab #\Newline #\Return))
+              return (char= c #\<))))
+
+(defun %fit-box (iw ih bx by bw bh par)
+  "Place an IW x IH image into box BX,BY,BW,BH per preserveAspectRatio PAR, as
+   (values x y w h).  `none' stretches; otherwise the image scales uniformly and is
+   aligned, `meet' (the default) fitting inside and `slice' covering."
+  (let* ((p (string-downcase (or par "xMidYMid meet")))
+         (slice (search "slice" p)))
+    (if (search "none" p)
+        (values bx by bw bh)
+        (let* ((s (if slice (max (/ bw iw) (/ bh ih)) (min (/ bw iw) (/ bh ih))))
+               (w (* iw s)) (h (* ih s))
+               (fx (cond ((search "xmin" p) 0d0) ((search "xmax" p) 1d0) (t 0.5d0)))
+               (fy (cond ((search "ymin" p) 0d0) ((search "ymax" p) 1d0) (t 0.5d0))))
+          (values (+ bx (* (- bw w) fx)) (+ by (* (- bh h) fy)) w h)))))
+
+(defun %render-image (ctx node ps)
+  "Draw an <image>.  Rasters go through *IMAGE-DECODER*; SVG hrefs are rendered by
+   stencil itself into an offscreen surface at DEVICE resolution — the recursion is
+   free, and routing SVG through a host decoder would mean pigment calling us to do
+   what we were already able to do."
+  (let* ((wa (attr node "width")) (ha (attr node "height"))
+         ;; ABSENT is not ZERO.  An absent width/height is `auto\' and takes the image\'s
+         ;; intrinsic size; an EXPLICIT zero disables rendering (SVG2 §12.3).  Reading
+         ;; both as 0d0 and calling that auto made width="0" draw a full-size image —
+         ;; it cost a test the moment auto was added, which is the cheapest possible
+         ;; way to be told the two cases are different.
+         (autow (or (null wa) (string-equal (string-trim " " wa) "auto")))
+         (autoh (or (null ha) (string-equal (string-trim " " ha) "auto")))
+         (bw (if autow 0d0 (parse-length wa 0d0 *viewport-width*)))
+         (bh (if autoh 0d0 (parse-length ha 0d0 *viewport-height*)))
+         (bx (parse-length (attr node "x") 0d0 *viewport-width*))
+         (by (parse-length (attr node "y") 0d0 *viewport-height*))
+         (href (or (attr node "href") (attr node "xlink:href"))))
+    (when (or (null href) (minusp bw) (minusp bh)
+              (and (not autow) (zerop bw)) (and (not autoh) (zerop bh)))
+      (return-from %render-image))
+    (multiple-value-bind (bytes mime) (%image-bytes href)
+      (when (null bytes) (return-from %render-image))
+      ;; AUTO SIZE.  A missing width or height is not zero, it is `auto\': the image
+      ;; contributes its own intrinsic size, and a missing pair means draw it at its
+      ;; natural size (SVG2 §12.3, which is also what browsers do).  So the raster has
+      ;; to be decoded BEFORE the box is known — which is why the decode is not guarded
+      ;; by the box being non-empty.
+      (multiple-value-bind (rgba iw ih)
+          (if (%svg-bytes-p bytes mime)
+              (%rasterize-svg-bytes ctx bytes
+                                    (if (plusp bw) bw *viewport-width*)
+                                    (if (plusp bh) bh *viewport-height*))
+              (when *image-decoder* (funcall *image-decoder* bytes)))
+        (when (and rgba (plusp iw) (plusp ih))
+          (let ((ar (/ (float iw 1d0) ih)))
+            (cond ((and autow autoh) (setf bw (float iw 1d0) bh (float ih 1d0)))
+                  (autow (setf bw (* bh ar)))
+                  (autoh (setf bh (/ bw ar))))))
+        (when (and rgba (plusp iw) (plusp ih) (plusp bw) (plusp bh))
+          (multiple-value-bind (px py pw ph)
+              (%fit-box iw ih bx by bw bh (attr node "preserveaspectratio"))
+            (g:save ctx)
+            (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-fill-opacity ps)))
+            ;; DRAW-IMAGE-RGBA paints the unit square of the current user space, so
+            ;; the placement is expressed as a transform rather than as coordinates —
+            ;; which is also what makes a rotated <image> come out rotated.
+            ;;
+            ;; AND THE SQUARE IS Y-UP.  gesso samples the source at (1 - v), the PDF
+            ;; convention it was written for in folio, so v=0 is the image's BOTTOM
+            ;; row.  SVG's user space is y-down, so the box is entered at its bottom
+            ;; edge with a negative y scale; without that every <image> came out
+            ;; vertically mirrored — recognisably the right picture, upside down.
+            (g:translate ctx px (+ py ph))
+            (g:scale ctx pw (- ph))
+            (g:draw-image-rgba ctx rgba iw ih)
+            (g:restore ctx)))))))
+
+(defun %rasterize-svg-bytes (ctx bytes bw bh)
+  "Render an SVG href into a straight-alpha RGBA image sized to the box in DEVICE
+   pixels, so a nested SVG is as sharp as the surface it lands on."
+  (let* ((src (map 'string #'code-char bytes))
+         (s (%ctm-scale ctx))
+         (w (max 1 (min 4096 (round (* bw s))))) (h (max 1 (min 4096 (round (* bh s))))))
+    (when (>= *pattern-depth* 4) (return-from %rasterize-svg-bytes nil))
+    (let ((root (ignore-errors (parse-svg src))))
+      (when root
+        (let* ((*pattern-depth* (1+ *pattern-depth*))
+               (sub (render-svg-to-canvas root :width w :height h
+                                               :canvas (scribe:make-rgba-canvas w h)))
+               (cv (g:context-canvas sub))
+               (px (scribe:canvas-pixels cv)) (ap (scribe:canvas-alpha cv))
+               (rgba (make-array (* w h 4) :element-type '(unsigned-byte 8))))
+          ;; premultiplied -> straight, which is what DRAW-IMAGE-RGBA documents itself
+          ;; as taking.
+          (dotimes (j (* w h))
+            (let ((a (if ap (aref ap j) 255)) (i3 (* 3 j)) (i4 (* 4 j)))
+              (if (zerop a)
+                  (setf (aref rgba i4) 0 (aref rgba (+ i4 1)) 0
+                        (aref rgba (+ i4 2)) 0 (aref rgba (+ i4 3)) 0)
+                  (setf (aref rgba i4) (min 255 (floor (* (aref px i3) 255) a))
+                        (aref rgba (+ i4 1)) (min 255 (floor (* (aref px (+ i3 1)) 255) a))
+                        (aref rgba (+ i4 2)) (min 255 (floor (* (aref px (+ i3 2)) 255) a))
+                        (aref rgba (+ i4 3)) a))))
+          (values rgba w h))))))
+
 (defun %anchor-x (ctx node text x)
   "X shifted for `text-anchor\' (SVG 1.1 \u00a710.9.1): the given X is where the anchor
    sits, not necessarily where the text starts.  `middle\' centres the advance on it and
@@ -687,6 +876,7 @@
     (cond
       ((member name '("svg" "g" "a" "switch") :test #'string=)
        (loop for c across (svg-node-children node) do (render-node ctx c ps)))
+      ((string= name "image") (%render-image ctx node ps))
       ((string= name "use")
        ;; SVG §5.6: clone the referenced element at the use's x/y offset.
        (let* ((href (or (attr node "href") (attr node "xlink:href")))

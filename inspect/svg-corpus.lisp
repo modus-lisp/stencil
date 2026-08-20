@@ -111,6 +111,30 @@
       (sb-ext:exit :code 3)))
   (format t "~&  fonts: ~a~%" scribe::*fonts-dir*))
 
+
+;;; ---- the raster decoder stencil cannot depend on --------------------------------------
+
+(defun pigment-decode (bytes)
+  "Decode BYTES to (values RGBA W H) with pigment, sniffing the format from the magic
+   number.  This is the host half of STENCIL:*IMAGE-DECODER*: pigment depends on
+   stencil (it renders SVG through it), so stencil cannot call pigment directly and the
+   direction has to be inverted with a hook.  The harness is a host like any other."
+  (let ((img (ignore-errors
+              (cond ((and (>= (length bytes) 8) (= (aref bytes 0) 137) (= (aref bytes 1) 80))
+                     (p:png-decode bytes))
+                    ((and (>= (length bytes) 3) (= (aref bytes 0) #xff) (= (aref bytes 1) #xd8))
+                     (p:jpeg-decode bytes))
+                    ((and (>= (length bytes) 3) (= (aref bytes 0) (char-code #\G))
+                          (= (aref bytes 1) (char-code #\I)))
+                     (p:gif-decode bytes))
+                    ((and (>= (length bytes) 12) (= (aref bytes 0) (char-code #\R))
+                          (= (aref bytes 8) (char-code #\W)))
+                     (p:webp-to-img bytes))
+                    (t nil)))))
+    (when img (values (p:img-rgba img) (p:img-w img) (p:img-h img)))))
+
+(setf st:*image-decoder* #'pigment-decode)
+
 ;;; ---- the metric -----------------------------------------------------------------------
 
 (defvar *delta* 48
@@ -193,6 +217,11 @@
   (handler-case
       (sb-ext:with-timeout *render-timeout*
       (let* ((src (read-file-string svg-path))
+             ;; A RELATIVE href RESOLVES AGAINST THE FILE, so the grader has to say
+             ;; where the file was; without this the corpus's ../../../resources/*.png
+             ;; images load nothing and the tests fail for the harness's reason.
+             (st:*document-directory* (make-pathname :name nil :type nil
+                                                     :defaults (pathname svg-path)))
              (root (st:parse-svg src)))
         (if (null root)
             (values nil :parse-failed)

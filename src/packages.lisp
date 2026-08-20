@@ -16,4 +16,7 @@
    #:emit-path-data
    ;; rendering (render.lisp)
    #:render-node #:render-svg #:render-svg-to-canvas #:svg-intrinsic-size
+   ;; host hooks: raster decoding lives above us (pigment depends on stencil, not
+   ;; the other way round), and a relative href needs an origin we are not given.
+   #:*image-decoder* #:*document-directory*
    #:svg-intrinsic-dimensions))
