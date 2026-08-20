@@ -32,6 +32,10 @@
 (defvar *defs* nil
   "During a render, a hash of id -> svg-node for every element, for <use href=#id>.")
 
+(defvar *use-stack* nil
+  "The <use> targets currently being expanded, innermost first.  A reference that is
+   already on it is a cycle: see the guard in RENDER-NODE.")
+
 (defun collect-ids (root)
   "A hash of id -> node for every id'd element under ROOT (for <use>)."
   (let ((tbl (make-hash-table :test 'equal)))
@@ -129,12 +133,118 @@
                 (g:add-color-stop grad (first s) (list (second s) (third s) (fourth s)) (fifth s)))
               grad)))))))
 
+;;; ---- paint servers (patterns) ---------------------------------------------
+;;;
+;;; <pattern> tiles a fragment of SVG over the shape.  It was listed as deferred and
+;;; drew NOTHING: url(#id) resolved to no paint and the shape was silently dropped,
+;;; which is how a wallpaper built out of two patterns rendered without either of
+;;; them and nothing anywhere said so.  0 of the corpus's 31 pattern tests passed.
+
+(defvar *patterns* nil
+  "During a render, a hash of id -> pattern svg-node for url(#id) paints.")
+
+(defvar *pattern-depth* 0
+  "Nesting depth of pattern tile rendering.  A pattern whose content is painted with
+   the same pattern is a cycle, and the corpus contains one; without this the tile
+   render recurses until the stack goes.")
+
+(defun collect-patterns (root)
+  "A hash of id -> node for every <pattern> under ROOT."
+  (let ((tbl (make-hash-table :test 'equal)))
+    (map-tree (lambda (n)
+                (when (string= (svg-node-name n) "pattern")
+                  (let ((id (attr n "id"))) (when id (setf (gethash id tbl) n)))))
+              root)
+    tbl))
+
+(defun %href-node (node tbl)
+  "The node NODE's href/xlink:href names, looked up in TBL."
+  (let ((href (or (attr node "href") (attr node "xlink:href"))))
+    (when (and href (> (length href) 1) (char= (char href 0) #\#))
+      (gethash (subseq href 1) tbl))))
+
+(defun %pattern-attr (node name &optional (depth 0))
+  "Attribute NAME on NODE, or inherited from the pattern it hrefs (SVG 1.1 §13.3:
+   a pattern with an href takes any attribute it does not itself specify from the
+   referenced one).  DEPTH bounds an href cycle."
+  (or (attr node name)
+      (when (< depth 8)
+        (let ((ref (%href-node node *patterns*)))
+          (when ref (%pattern-attr ref name (1+ depth)))))))
+
+(defun %pattern-content (node &optional (depth 0))
+  "The children to tile: NODE's own, or — when it has none — those of the pattern it
+   hrefs, which is how the corpus's href patterns supply their content."
+  (if (plusp (length (svg-node-children node)))
+      (svg-node-children node)
+      (when (< depth 8)
+        (let ((ref (%href-node node *patterns*)))
+          (if ref (%pattern-content ref (1+ depth)) #())))))
+
+(defun %ctm-scale (ctx)
+  "Device pixels per user unit under the current transform, as one number: the square
+   root of the absolute determinant.  The tile is rasterized at this resolution so a
+   pattern in a scaled-up group is not a grid of visibly enlarged tile pixels."
+  (let ((m (g:ctm ctx)))
+    (let ((det (abs (- (* (elt m 0) (elt m 3)) (* (elt m 1) (elt m 2))))))
+      (max 0.05d0 (min 16d0 (sqrt (max det 1d-9)))))))
+
+(defun build-pattern (ctx node)
+  "A gesso pattern for <pattern> NODE, placed for the current path, or NIL when the
+   pattern is one that disables painting — a zero or negative width/height, or no
+   content at all (SVG 1.1 §13.3: the element is then not rendered)."
+  (when (>= *pattern-depth* 4) (return-from build-pattern nil))
+  (let* ((obb (not (string-equal (or (%pattern-attr node "patternunits") "objectBoundingBox")
+                                 "userSpaceOnUse")))
+         (content (%pattern-content node)))
+    (when (zerop (length content)) (return-from build-pattern nil))
+    (multiple-value-bind (nx ny xx xy) (g:path-user-bounds ctx)
+      (unless nx (setf nx 0d0 ny 0d0 xx 1d0 xy 1d0))
+      (let* ((bx nx) (by ny) (bw (- xx nx)) (bh (- xy ny))
+             (x (%grad-coord (or (%pattern-attr node "x") "0") obb bx bw))
+             (y (%grad-coord (or (%pattern-attr node "y") "0") obb by bh))
+             ;; Width/height are LENGTHS, not coordinates: under objectBoundingBox
+             ;; they are a fraction OF the box, not a point IN it, so they must not
+             ;; pick up the box origin the way x and y do.
+             (w (if obb (* (%frac (or (%pattern-attr node "width") "0")) bw)
+                    (parse-length (or (%pattern-attr node "width") "0") 0d0)))
+             (h (if obb (* (%frac (or (%pattern-attr node "height") "0")) bh)
+                    (parse-length (or (%pattern-attr node "height") "0") 0d0))))
+        (when (or (<= w 0d0) (<= h 0d0)) (return-from build-pattern nil))
+        (let* ((s (%ctm-scale ctx))
+               (tpw (max 1 (min 2048 (round (* w s)))))
+               (tph (max 1 (min 2048 (round (* h s)))))
+               (tile (g:make-context tpw tph :alpha t))
+               (vb (parse-viewbox (%pattern-attr node "viewbox")))
+               (content-obb (string-equal (or (%pattern-attr node "patterncontentunits")
+                                              "userSpaceOnUse")
+                                          "objectBoundingBox")))
+          ;; Into the tile's own space.  The pattern content's origin is the tile's
+          ;; corner — NOT (x,y) in user space — so there is no translate by -x/-y here.
+          (g:scale tile (/ tpw w) (/ tph h))
+          (cond
+            (vb (let ((sx (/ w (third vb))) (sy (/ h (fourth vb))))
+                  (let ((u (min sx sy)))
+                    (g:scale tile u u)
+                    (g:translate tile (- (first vb)) (- (second vb))))))
+            ;; viewBox wins over patternContentUnits (§13.3), so this is the else.
+            (content-obb (g:scale tile bw bh)))
+          (let ((*pattern-depth* (1+ *pattern-depth*)))
+            (loop for c across content do (render-node tile c (make-pstate))))
+          (g:make-pattern :tile (g:context-canvas tile)
+                          :x x :y y :w w :h h
+                          :inv (let ((pt (%pattern-attr node "patterntransform")))
+                                 (when pt (g:mat-invert (parse-transform pt))))))))))
+
 (defun %paint-source (ctx paint)
   "The gesso paint for a pstate fill/stroke value: a solid colour list, a resolved
-   gradient, or NIL (for :none or an unresolvable reference)."
+   gradient or pattern, or NIL (for :none or an unresolvable reference)."
   (cond ((and (consp paint) (eq (car paint) :url))
-         (let ((node (and *gradients* (gethash (cdr paint) *gradients*))))
-           (and node (build-gradient ctx node))))
+         (let ((gnode (and *gradients* (gethash (cdr paint) *gradients*)))
+               (pnode (and *patterns* (gethash (cdr paint) *patterns*))))
+           (cond (gnode (build-gradient ctx gnode))
+                 (pnode (build-pattern ctx pnode))
+                 (t nil))))
         ((and (consp paint) (numberp (car paint))) paint)
         (t nil)))
 
@@ -190,6 +300,41 @@
           (g:set-global-alpha ctx (* (pstate-opacity ps) (pstate-stroke-opacity ps)))
           (g:stroke-path ctx))))))
 
+(defun %rect-radii (rx-raw ry-raw w h)
+  "The effective (values rx ry) of a <rect>, per SVG 1.1 §9.2.  Either radius alone
+   supplies the other — `rx' with no `ry' is a CIRCULAR corner, not a corner half
+   missing — a negative one is invalid and means auto, and both are clamped to half
+   the side so a radius larger than the rect cannot fold it inside out."
+  (let* ((rx (and rx-raw (parse-length rx-raw 0d0)))
+         (ry (and ry-raw (parse-length ry-raw 0d0)))
+         (rx (if (and rx (minusp rx)) nil rx))
+         (ry (if (and ry (minusp ry)) nil ry))
+         (rx (or rx ry 0d0))
+         (ry (or ry rx 0d0)))
+    (values (max 0d0 (min rx (/ w 2))) (max 0d0 (min ry (/ h 2))))))
+
+(defun %emit-rect (ctx x y w h rx-raw ry-raw)
+  "A <rect>, rounded when it asks to be.  rx/ry were IGNORED — every rounded rect in
+   every SVG came out with square corners, and nothing said so, because a rect with
+   the wrong corners is still a rect.  It showed up as a pattern test whose pattern
+   was right and whose container was the wrong shape."
+  (multiple-value-bind (rx ry) (%rect-radii rx-raw ry-raw w h)
+    (if (or (<= rx 0d0) (<= ry 0d0))
+        (g:rect ctx x y w h)
+        ;; G:ELLIPSE appends its flattened arc to the open subpath, so the sides are
+        ;; LINE-TOs between corner arcs and the whole thing is one closed subpath.
+        (let ((x1 (+ x w)) (y1 (+ y h)) (hp (/ pi 2)))
+          (g:move-to ctx (+ x rx) y)
+          (g:line-to ctx (- x1 rx) y)
+          (g:ellipse ctx (- x1 rx) (+ y ry) rx ry 0d0 (- hp) 0d0 nil)
+          (g:line-to ctx x1 (- y1 ry))
+          (g:ellipse ctx (- x1 rx) (- y1 ry) rx ry 0d0 0d0 hp nil)
+          (g:line-to ctx (+ x rx) y1)
+          (g:ellipse ctx (+ x rx) (- y1 ry) rx ry 0d0 hp pi nil)
+          (g:line-to ctx x (+ y ry))
+          (g:ellipse ctx (+ x rx) (+ y ry) rx ry 0d0 pi (* 1.5d0 pi) nil)
+          (g:close-path ctx)))))
+
 (defun %emit-shape (ctx node)
   "Emit basic-shape NODE's geometry into the CURRENT gesso path (no begin-path, so
    several shapes can union into one path — used for clipPath).  Returns
@@ -198,7 +343,9 @@
     (flet ((len (a &optional (d 0d0)) (parse-length (attr node a) d)))
       (cond
         ((string= name "rect")
-         (g:rect ctx (len "x") (len "y") (len "width") (len "height")) nil)
+         (%emit-rect ctx (len "x") (len "y") (len "width") (len "height")
+                     (attr node "rx") (attr node "ry"))
+         nil)
         ((string= name "circle")
          (g:arc ctx (len "cx") (len "cy") (len "r") 0d0 (* 2d0 pi) nil) nil)
         ((string= name "ellipse")
@@ -270,10 +417,17 @@
        (let* ((href (or (attr node "href") (attr node "xlink:href")))
               (ref (and href (> (length href) 1) (char= (char href 0) #\#) *defs*
                         (gethash (subseq href 1) *defs*))))
-         (when ref
-           (g:translate ctx (parse-length (attr node "x") 0d0)
-                        (parse-length (attr node "y") 0d0))
-           (render-node ctx ref ps))))
+         ;; A <use> that reaches an element already being expanded is a CYCLE, and SVG
+         ;; §5.6 says such a document is in error and the element is not rendered.  There
+         ;; was no guard: `<use href="#a">' inside `#a' recursed until the control stack
+         ;; went, which took the whole corpus run down with it twice — once as a stack
+         ;; exhaustion at test 1304, and once, after unrelated changes shifted the frame
+         ;; size, as a hang that never terminated at all.
+         (when (and ref (not (member ref *use-stack*)))
+           (let ((*use-stack* (cons ref *use-stack*)))
+             (g:translate ctx (parse-length (attr node "x") 0d0)
+                          (parse-length (attr node "y") 0d0))
+             (render-node ctx ref ps)))))
       ((string= name "text")
        (let ((tx (parse-length (attr node "x") 0d0)) (ty (parse-length (attr node "y") 0d0))
              (p (%paint-source ctx (pstate-fill ps))))
@@ -353,7 +507,8 @@ the sizing tests probe."
                 (g:translate ctx offx offy)
                 (g:scale ctx s s)
                 (g:translate ctx (- (first vb)) (- (second vb)))))))
-      (let ((*gradients* (collect-gradients root)) (*defs* (collect-ids root)))
+      (let ((*gradients* (collect-gradients root)) (*defs* (collect-ids root))
+            (*patterns* (collect-patterns root)))
         (render-node ctx root (make-pstate)))
       ctx)))
 
