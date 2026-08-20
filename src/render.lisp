@@ -566,25 +566,80 @@
       (g:set-soft-mask ctx m)
       t)))
 
-(defun %apply-clip (ctx clip-node)
-  "Intersect the gesso clip with the union of CLIP-NODE's shapes, in the current
-   user space (clipPathUnits=userSpaceOnUse; objectBoundingBox is not handled).
-   Each shape honours its own `transform` and `clip-rule` (nonzero default)."
-  (g:begin-path ctx)
-  (let ((rule :nonzero))
-    (loop for shape across (svg-node-children clip-node)
-          for name = (svg-node-name shape)
-          when (member name '("rect" "circle" "ellipse" "polygon" "polyline"
-                              "line" "path") :test #'string=)
-          do (let ((tf (attr shape "transform"))
-                   (cr (%prop shape "clip-rule")))
-               (when (and cr (string-equal (string-trim " " cr) "evenodd"))
-                 (setf rule :evenodd))
-               (g:save ctx)
-               (when tf (apply #'g:transform ctx (parse-transform tf)))
-               (%emit-shape ctx shape)
-               (g:restore ctx)))
-    (g:clip ctx rule)))
+(defun %clip-shape-node (n)
+  "The shape a clipPath child contributes, following a <use> to its target.  Only
+   shapes and text clip (SVG 1.1 §14.3); anything else contributes nothing."
+  (cond ((member (svg-node-name n) '("rect" "circle" "ellipse" "polygon" "polyline"
+                                     "line" "path") :test #'string=)
+         n)
+        ((string= (svg-node-name n) "use")
+         (let ((href (or (attr n "href") (attr n "xlink:href"))))
+           (when (and href (> (length href) 1) (char= (char href 0) #\#) *defs*)
+             (let ((ref (gethash (subseq href 1) *defs*)))
+               (when ref (%clip-shape-node ref))))))
+        (t nil)))
+
+(defun %display-none-p (n)
+  "True when N is display:none, which removes it from a clipPath's geometry entirely
+   (§14.3) — not merely from what is painted."
+  (let ((d (%prop n "display")))
+    (and d (string-equal (string-trim " " d) "none"))))
+
+(defun %apply-clip (ctx clip-node &optional node)
+  "Intersect the gesso clip with the union of CLIP-NODE's shapes.
+
+   THREE THINGS BEYOND THE SHAPES, all of which were missing and each of which
+   produced a clip of the right kind in the wrong place:
+
+   - the `transform' ON THE CLIPPATH ELEMENT ITSELF, not just on its children;
+   - clipPathUnits=\"objectBoundingBox\", where the children's coordinates are
+     fractions of the clipped object's bounding box rather than user units — the
+     same idea masks needed, and the reason NODE is a parameter;
+   - <use> children, which resolve to the shape they name, and display:none
+     children, which contribute no geometry at all."
+  (let* ((obb (string-equal (or (attr clip-node "clippathunits") "userSpaceOnUse")
+                            "objectBoundingBox"))
+         ;; BEFORE begin-path: %NODE-USER-BBOX builds and discards paths of its own.
+         (bbox (when (and obb node)
+                 (multiple-value-list (%node-user-bbox ctx node)))))
+    (when (and obb (null (first bbox)))
+      ;; objectBoundingBox units against an object with no box: the clip is empty,
+      ;; which hides the element rather than leaving it unclipped.
+      (g:begin-path ctx) (g:clip ctx :nonzero)
+      (return-from %apply-clip))
+    (let ((rule :nonzero))
+      ;; THE PATH IS BUILT UNDER THE TRANSFORM AND CLIPPED AFTER IT IS UNWOUND.  G:CLIP
+      ;; writes the clip into the GSTATE, so wrapping it in a SAVE/RESTORE pair throws it
+      ;; away again — which is precisely what a first version of this did, taking
+      ;; clipPath from 24/52 to 4/52 with a dozen tests fully white.  The path itself
+      ;; lives in the context's subpaths and is already in device space by the time it is
+      ;; emitted, so it survives the RESTORE that the clip would not have.
+      (g:save ctx)
+      (let ((tf (attr clip-node "transform")))
+        (when tf (apply #'g:transform ctx (parse-transform tf))))
+      (when obb
+        (destructuring-bind (bx by bx1 by1) bbox
+          (g:translate ctx bx by)
+          (g:scale ctx (- bx1 bx) (- by1 by))))
+      (g:begin-path ctx)
+      (loop for child across (svg-node-children clip-node)
+            for shape = (and (not (%display-none-p child)) (%clip-shape-node child))
+            when shape
+              do (let ((tf (attr child "transform"))
+                       (cr (%prop child "clip-rule")))
+                   (when (and cr (string-equal (string-trim " " cr) "evenodd"))
+                     (setf rule :evenodd))
+                   (g:save ctx)
+                   (when tf (apply #'g:transform ctx (parse-transform tf)))
+                   ;; A <use> child contributes its target's geometry at the use's
+                   ;; own x/y, so that offset has to survive the indirection.
+                   (when (string= (svg-node-name child) "use")
+                     (g:translate ctx (parse-length (attr child "x") 0d0)
+                                  (parse-length (attr child "y") 0d0)))
+                   (%emit-shape ctx shape)
+                   (g:restore ctx)))
+      (g:restore ctx)
+      (g:clip ctx rule))))
 
 (defun render-node (ctx node parent-ps)
   "Render NODE and its subtree onto gesso context CTX, inheriting PARENT-PS."
@@ -600,7 +655,7 @@
       (return-from render-node))
     (g:save ctx)
     (let ((tf (attr node "transform"))) (when tf (apply #'g:transform ctx (parse-transform tf))))
-    (let ((clip-node (%clip-ref node))) (when clip-node (%apply-clip ctx clip-node)))
+    (let ((clip-node (%clip-ref node))) (when clip-node (%apply-clip ctx clip-node node)))
     ;; After the clip and inside the G:SAVE, so G:RESTORE takes the soft mask back off
     ;; with everything else — a mask that outlived its element would silently dim the
     ;; rest of the document.
