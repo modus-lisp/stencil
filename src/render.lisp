@@ -425,6 +425,147 @@
           (let ((n (gethash id *defs*)))
             (when (and n (string= (svg-node-name n) "clippath")) n)))))))
 
+;;; ---- masks ----------------------------------------------------------------
+;;;
+;;; <mask> paints a fragment offscreen and uses its LUMINANCE as an alpha channel:
+;;; white shows the element, black hides it, grey is translucent.  gesso already had
+;;; the substrate — a device-space soft mask multiplied into every paint — so this is
+;;; wiring, not invention.  The corpus was passing 4 of 39 mask tests, and most of
+;;; those were the ones where the right answer is to draw nothing.
+
+(defvar *mask-depth* 0
+  "Nesting depth of mask rendering, to stop a mask that references itself.")
+
+(defun %mask-ref (node)
+  "The <mask> element referenced by NODE's `mask=\"url(#id)\"', or NIL."
+  (let ((m (%prop node "mask")))
+    (when (and m *defs*)
+      (let ((id (%url-id m)))
+        (when id
+          (let ((n (gethash id *defs*)))
+            (when (and n (string= (svg-node-name n) "mask")) n)))))))
+
+(defun %luminance-mask (mask-ctx w h alpha-only)
+  "A device-space alpha array (W*H doubles in 0..1) from the rendered MASK-CTX: the
+   sRGB luminance of each pixel times its alpha, or — for mask-type=\"alpha\" — the
+   alpha alone.
+
+   sRGB coefficients, which is what browsers do.  SVG 1.1 specified linearRGB here
+   and the corpus has a test pinning that; matching Chromium is the harness's whole
+   premise, so sRGB it is, and the linearRGB case is a known failure rather than a
+   silent difference."
+  (let* ((cv (g:context-canvas mask-ctx))
+         (px (scribe:canvas-pixels cv)) (ap (scribe:canvas-alpha cv))
+         (out (make-array (* w h) :element-type 'double-float :initial-element 0d0)))
+    (dotimes (j (* w h) out)
+      (let ((a (if ap (aref ap j) 255)))
+        (setf (aref out j)
+              (if (zerop a)
+                  0d0
+                  (if alpha-only
+                      (/ a 255d0)
+                      ;; PIXELS ARE PREMULTIPLIED, so the luminance of the premultiplied
+                      ;; colour already carries the alpha factor — dividing it out here
+                      ;; and multiplying it back would only add rounding.
+                      (min 1d0 (/ (+ (* 0.2126d0 (aref px (* 3 j)))
+                                     (* 0.7152d0 (aref px (+ (* 3 j) 1)))
+                                     (* 0.0722d0 (aref px (+ (* 3 j) 2))))
+                                  255d0)))))))))
+
+(defun %node-user-bbox (ctx node)
+  "The union of NODE's subtree geometry in the CURRENT user space, as
+   (values x0 y0 x1 y1), or NIL when the subtree draws nothing.  Each descendant's own
+   `transform' is applied on the way down, so this is the object bounding box a
+   maskUnits=\"objectBoundingBox\" region is a fraction of."
+  (let ((x0 nil) (y0 nil) (x1 nil) (y1 nil))
+    (labels ((walk (n)
+               (g:save ctx)
+               (let ((tf (attr n "transform")))
+                 (when tf (apply #'g:transform ctx (parse-transform tf))))
+               (g:begin-path ctx)
+               (unless (eq (%emit-shape ctx n) :skip)
+                 (multiple-value-bind (ax ay bx by) (g:path-user-bounds ctx)
+                   (when ax
+                     (setf x0 (if x0 (min x0 ax) ax) y0 (if y0 (min y0 ay) ay)
+                           x1 (if x1 (max x1 bx) bx) y1 (if y1 (max y1 by) by)))))
+               (loop for c across (svg-node-children n) do (walk c))
+               (g:restore ctx)))
+      (walk node))
+    (when x0 (values x0 y0 x1 y1))))
+
+(defun %mask-region (ctx mask-node node)
+  "The mask's region rectangle in USER space, as (values x y w h), or NIL to mask
+   nothing out.  SVG 1.1 §14.4: maskUnits defaults to objectBoundingBox and the
+   region defaults to -10%/-10%/120%/120% of it — deliberately larger than the object,
+   because a mask is allowed to be blurred or offset beyond what it masks."
+  (let* ((units (or (attr mask-node "maskunits") "objectBoundingBox"))
+         (obb (not (string-equal units "userSpaceOnUse")))
+         (rx (or (attr mask-node "x") "-10%")) (ry (or (attr mask-node "y") "-10%"))
+         (rw (or (attr mask-node "width") "120%")) (rh (or (attr mask-node "height") "120%")))
+    (if obb
+        (multiple-value-bind (bx0 by0 bx1 by1) (%node-user-bbox ctx node)
+          (when bx0
+            (let ((bw (- bx1 bx0)) (bh (- by1 by0)))
+              (values (+ bx0 (* (%frac rx) bw)) (+ by0 (* (%frac ry) bh))
+                      (* (%frac rw) bw) (* (%frac rh) bh)))))
+        (values (parse-length rx 0d0 *viewport-width*)
+                (parse-length ry 0d0 *viewport-height*)
+                (parse-length rw 0d0 *viewport-width*)
+                (parse-length rh 0d0 *viewport-height*)))))
+
+(defun %clip-mask-to-region (m ctx w h rx ry rw rh)
+  "Zero every entry of device-space mask M outside the user-space rectangle
+   RX,RY,RW,RH.  Each pixel is mapped BACK through the inverse CTM rather than the
+   rectangle being mapped forward, because under a rotation the forward image of a
+   rectangle is not a rectangle and clipping to its bounding box would leak the
+   corners."
+  (let ((inv (g:mat-invert (g:ctm ctx))))
+    (when inv
+      (dotimes (py h)
+        (dotimes (px w)
+          (let ((j (+ px (* py w))))
+            (when (plusp (aref m j))
+              (multiple-value-bind (ux uy) (g:mat-apply inv (+ px 0.5d0) (+ py 0.5d0))
+                (unless (and (<= rx ux (+ rx rw)) (<= ry uy (+ ry rh)))
+                  (setf (aref m j) 0d0))))))))))
+
+(defun %apply-mask (ctx mask-node ps &optional node)
+  "Render MASK-NODE offscreen under the CURRENT transform and install its luminance
+   as the gesso soft mask.  Returns T when a mask was installed.
+
+   The offscreen context is the same DEVICE size as the target and is given the same
+   CTM, so the result is already in device space — which is what SET-SOFT-MASK wants
+   and what makes a mask under a rotated group land where the group did."
+  (when (>= *mask-depth* 4) (return-from %apply-mask nil))
+  (let* ((cv (g:context-canvas ctx))
+         (w (scribe:canvas-width cv)) (h (scribe:canvas-height cv))
+         (mctx (g:make-context w h :alpha t)))
+    (apply #'g:set-transform mctx (g:ctm ctx))
+    (let ((*mask-depth* (1+ *mask-depth*)))
+      ;; A mask's own content may be masked or clipped in turn; RENDER-NODE handles
+      ;; that, so the children go through it exactly as any other subtree would.
+      (loop for c across (svg-node-children mask-node)
+            do (render-node mctx c (make-pstate :font-size (pstate-font-size ps)))))
+    (let* ((mt (or (%prop mask-node "mask-type") (attr mask-node "mask-type")))
+           (alpha-only (and mt (string-equal (string-trim " " mt) "alpha")))
+           (m (%luminance-mask mctx w h alpha-only))
+           (prev (g:soft-mask ctx)))
+      ;; The REGION last: content outside it is not masked-out content, it is content
+      ;; the mask never covered, and a mask that does not cover a pixel hides it.
+      (when node
+        (multiple-value-bind (rx ry rw rh) (%mask-region ctx mask-node node)
+          (if (and rx (plusp rw) (plusp rh))
+              (%clip-mask-to-region m ctx w h rx ry rw rh)
+              ;; A degenerate region masks the element away entirely (§14.4).
+              (when rx (fill m 0d0)))))
+      ;; NESTED masks multiply: an element inside a masked group is hidden where
+      ;; EITHER mask hides it, and taking only the inner one would let content escape
+      ;; the outer mask entirely.
+      (when prev
+        (dotimes (j (* w h)) (setf (aref m j) (* (aref m j) (aref prev j)))))
+      (g:set-soft-mask ctx m)
+      t)))
+
 (defun %apply-clip (ctx clip-node)
   "Intersect the gesso clip with the union of CLIP-NODE's shapes, in the current
    user space (clipPathUnits=userSpaceOnUse; objectBoundingBox is not handled).
@@ -460,6 +601,10 @@
     (g:save ctx)
     (let ((tf (attr node "transform"))) (when tf (apply #'g:transform ctx (parse-transform tf))))
     (let ((clip-node (%clip-ref node))) (when clip-node (%apply-clip ctx clip-node)))
+    ;; After the clip and inside the G:SAVE, so G:RESTORE takes the soft mask back off
+    ;; with everything else — a mask that outlived its element would silently dim the
+    ;; rest of the document.
+    (let ((mask-node (%mask-ref node))) (when mask-node (%apply-mask ctx mask-node ps node)))
     (cond
       ((member name '("svg" "g" "a" "switch") :test #'string=)
        (loop for c across (svg-node-children node) do (render-node ctx c ps)))
