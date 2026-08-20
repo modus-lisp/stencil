@@ -1,10 +1,16 @@
 ;;;; self-test.lisp — exercises the stencil parse -> DOM -> render pipeline.
 ;;;;   sbcl --script inspect/self-test.lisp
 (require :asdf)
+;; EVERY sibling, not three by name.  This listed stencil, gesso and scribe; scribe later
+;; grew a brotli-pure dependency, and from that day `sbcl --script inspect/self-test.lisp'
+;; — the command in the README — died inside ASDF before the first check ran, while the
+;; README went on reporting the checks green.  A registry that names its dependencies one
+;; at a time breaks the next time somebody adds one, and it breaks SILENTLY, because a
+;; test suite that will not start looks a lot like a test suite with nothing to say.
 (let ((here (directory-namestring *load-truename*)))
   (push (truename (merge-pathnames "../" here)) asdf:*central-registry*)
-  (push (truename (merge-pathnames "../../gesso/" here)) asdf:*central-registry*)
-  (push (truename (merge-pathnames "../../scribe/" here)) asdf:*central-registry*))
+  (dolist (d (directory (merge-pathnames "../../*/" here)))
+    (push d asdf:*central-registry*)))
 (asdf:load-system "stencil")
 (defpackage #:stencil.self-test (:use #:cl) (:local-nicknames (#:st #:stencil) (#:g #:gesso) (#:s #:scribe)))
 (in-package #:stencil.self-test)
