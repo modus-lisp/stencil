@@ -6,7 +6,8 @@ onto scribe's rasterizer.  No FFI, no librsvg, no Cairo."
   :version "0.0.1"
   :author "ynniv"
   :license "MIT"
-  :depends-on ("gesso")
+  :depends-on ("gesso" "cram")   ; cram: gzip, for .svgz (SVG 1.1 appendix on
+                                ; compressed documents) — pure CL and dependency-free
   :serial t
   :components
   ((:module "src"

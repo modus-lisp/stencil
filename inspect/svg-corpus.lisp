@@ -25,6 +25,17 @@
 ;;;; Buckets are the corpus's own directories, because they are already a feature map: what
 ;;;; comes out is not a score but a to-do list ordered by how much of SVG each line is.
 ;;;;
+;;;; WHERE THE ORACLE IS WRONG.  Grading against a browser means inheriting the browser's
+;;;; gaps: anything Chromium does not implement, we are marked wrong for implementing.  The
+;;;; known case is .svgz — a gzipped SVG, which SVG 1.1 appendix B defines and Chromium will
+;;;; not load over file:// without a Content-Encoding header.  stencil renders those two
+;;;; tests correctly and scores 0/2 for it; the corpus's OWN reference PNGs (which ship
+;;;; beside each .svg and are rendered by resvg) show the picture stencil draws.
+;;;;
+;;;; So when a failure looks like it might be ours-is-right, open the corpus's shipped
+;;;; reference next to Chromium's.  Disagreement between those two is the tell, and it costs
+;;;; one look at a PNG.
+;;;;
 ;;;;   node inspect/chrome-shot.js man.tsv > sizes.tsv 2> refs.log
 ;;;;   sbcl --non-interactive --eval '(load "~/quicklisp/setup.lisp")' \
 ;;;;        --load inspect/svg-corpus.lisp -- sizes.tsv [out-dir]

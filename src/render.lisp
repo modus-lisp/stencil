@@ -720,6 +720,17 @@
                  (read-sequence b in)
                  (values b nil)))))))))
 
+(defun %gunzip-if-needed (bytes)
+  "BYTES, decompressed when they are gzip.  A .svgz is a gzipped .svg (SVG 1.1
+   appendix B) and both the corpus and the wider web serve them, so an SVG renderer
+   that cannot open one is a renderer that fails on a file type its own spec
+   defines.  CRAM has the inflate; a bad stream falls back to the raw bytes rather
+   than signalling, since the caller's next move — sniff, then parse — will reject
+   them anyway with a better message."
+  (if (and (>= (length bytes) 2) (= (aref bytes 0) #x1f) (= (aref bytes 1) #x8b))
+      (or (ignore-errors (cram:gzip-decompress bytes)) bytes)
+      bytes))
+
 (defun %svg-bytes-p (bytes mime)
   "True when BYTES are SVG/XML rather than a raster: the MIME says so, or the first
    non-space character is a `<'.  The corpus has data URIs typed `data:;base64' with
@@ -767,6 +778,7 @@
       (return-from %render-image))
     (multiple-value-bind (bytes mime) (%image-bytes href)
       (when (null bytes) (return-from %render-image))
+      (setf bytes (%gunzip-if-needed bytes))
       ;; AUTO SIZE.  A missing width or height is not zero, it is `auto\': the image
       ;; contributes its own intrinsic size, and a missing pair means draw it at its
       ;; natural size (SVG2 §12.3, which is also what browsers do).  So the raster has
