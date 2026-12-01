@@ -40,7 +40,7 @@ and places rendered SVG into page layout.
 - `<text>`/`<tspan>` shaped by scribe via `gesso:fill-text`.
 - Presentation attributes (inline `style` and attribute forms), inheritance,
   `transform`, and `viewBox`-to-viewport scaling.
-- Self-test (`inspect/self-test.lisp`): 19 checks green — DOM queries, every
+- Self-test (`inspect/self-test.lisp`, run by `bin/test`): 23 checks green — DOM queries, every
   attribute parser, shape/path/text rendering, viewBox scaling.
 
 ## Deferred
@@ -67,7 +67,17 @@ and places rendered SVG into page layout.
 ## Run the tests
 
 ```
-sbcl --script inspect/self-test.lisp
+bin/test
 ```
+
+`bin/test` runs `(asdf:test-system "stencil")`, which loads `inspect/self-test.lisp`:
+the parser, DOM queries, every attribute parser, and shapes, paths, text and gradients
+rendered and checked by pixel.  Offline, a second or two once compiled.  It is a Lisp
+file that runs on `$LISP` (default `sbcl`): `LISP=modus bin/test`.  It finds gesso,
+scribe and cram checked out beside this repo.
+
+`inspect/svg-corpus.lisp` grades stencil against Chromium's renderings of an SVG test
+corpus (`inspect/chrome-shot.js` makes those), so it needs a browser and the corpus and
+is run by hand.  stencil has no command of its own; it is a library.
 
 Pure Common Lisp. No FFI.

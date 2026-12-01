@@ -37,7 +37,7 @@
 ;;;; one look at a PNG.
 ;;;;
 ;;;;   node inspect/chrome-shot.js man.tsv > sizes.tsv 2> refs.log
-;;;;   sbcl --non-interactive --eval '(load "~/quicklisp/setup.lisp")' \
+;;;;   $LISP --non-interactive --eval '(load "~/quicklisp/setup.lisp")' \
 ;;;;        --load inspect/svg-corpus.lisp -- sizes.tsv [out-dir]
 ;;;;
 ;;;; With OUT-DIR it writes ours/<name>.png and, for every failure, diff/<name>.png — the

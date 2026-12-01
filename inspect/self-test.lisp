@@ -1,5 +1,6 @@
 ;;;; self-test.lisp — exercises the stencil parse -> DOM -> render pipeline.
-;;;;   sbcl --script inspect/self-test.lisp
+;;;;   bin/test                          (asdf:test-system "stencil" loads this file)
+;;;;   $LISP --script inspect/self-test.lisp
 (require :asdf)
 ;; EVERY sibling, not three by name.  This listed stencil, gesso and scribe; scribe later
 ;; grew a brotli-pure dependency, and from that day `sbcl --script inspect/self-test.lisp'
@@ -7,15 +8,17 @@
 ;; README went on reporting the checks green.  A registry that names its dependencies one
 ;; at a time breaks the next time somebody adds one, and it breaks SILENTLY, because a
 ;; test suite that will not start looks a lot like a test suite with nothing to say.
-(let ((here (directory-namestring *load-truename*)))
-  (push (truename (merge-pathnames "../" here)) asdf:*central-registry*)
-  (dolist (d (directory (merge-pathnames "../../*/" here)))
-    (push d asdf:*central-registry*)))
-(asdf:load-system "stencil")
+;; Under bin/test, stencil is loaded already and ASDF knows where everything is.
+(unless (asdf:component-loaded-p "stencil")
+  (let ((here (directory-namestring *load-truename*)))
+    (push (truename (merge-pathnames "../" here)) asdf:*central-registry*)
+    (dolist (d (directory (merge-pathnames "../../*/" here)))
+      (push d asdf:*central-registry*)))
+  (asdf:load-system "stencil"))
 (defpackage #:stencil.self-test (:use #:cl) (:local-nicknames (#:st #:stencil) (#:g #:gesso) (#:s #:scribe)))
 (in-package #:stencil.self-test)
 
-(defvar *pass* 0) (defvar *fail* 0)
+(defparameter *pass* 0) (defparameter *fail* 0)
 (defun ok (label test) (if test (incf *pass*) (progn (incf *fail*) (format t "~&FAIL ~a~%" label))))
 (defun near (a b &optional (tol 16)) (<= (abs (- a b)) tol))
 (defun cnear (c want) (every #'near c want))
@@ -95,4 +98,6 @@
   (ok "svg radial gradient edge is outer"   (let ((c (px ctx 30 4)))  (and (< (first c) 80) (> (second c) 90)))))
 
 (format t "~&stencil self-test: ~a passed, ~a failed~%" *pass* *fail*)
-(when (plusp *fail*) (uiop:quit 1))
+;; An error, not a quit: bin/test loads this file into its image, and test-op ignores
+;; what PERFORM returns.  Run on its own with --script, it still exits non-zero.
+(when (plusp *fail*) (error "stencil self-test: ~a failed" *fail*))
